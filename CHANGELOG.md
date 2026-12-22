@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 (2026-12-22)
+
+- A disk with no AIX label at its start is searched for one, or for filesystems, so AIX disks
+  that begin part of the way into a LUN can be mounted. Applies to all commands.
+- An LV that holds a whole AIX disk, as on a VIOS, is pointed out
+
 ## 0.2.0 (2026-12-22)
 
 Still experimental: not yet validated on a real AIX disk.

@@ -258,6 +258,36 @@ fn damaged_metadata_falls_back() {
     check_jfs1(&**v.fs.as_ref().unwrap().as_ref().unwrap());
 }
 
+/// `pad` bytes of something else, then `i`.
+fn shifted(i: &Img, pad: usize) -> Img {
+    let mut o = Img::new(pad + i.0.len());
+    o.put(4096, b"_LVM"); // a stray label must not be taken for a disk
+    o.put(pad, &i.0);
+    o
+}
+
+#[test]
+fn searches_for_a_disk_that_starts_late() {
+    let mut disks = sample_vg();
+    // One label straddles a 4 MiB search step; the other disk starts normally.
+    disks[0] = shifted(&disks[0], (4 << 20) - 512 * 5);
+    let (_t, p) = Tmp::new("late", &disks);
+    let s = Set::open(&p, &Options::default()).unwrap();
+    assert!(s.report.iter().any(|l| l.contains("found at byte offset 0x3ff600")), "{:#?}", s.report);
+    check_jfs2(fs_of(&s, "hd1"));
+    check_jfs1(fs_of(&s, "hd2"));
+
+    // First label destroyed: found through the second one.
+    disks[0].0[(4 << 20) - 512 * 5 + 7 * 512..][..512].fill(0);
+    let (_t, p) = Tmp::new("late2", &disks);
+    check_jfs2(fs_of(&Set::open(&p, &Options::default()).unwrap(), "hd1"));
+
+    // No LVM at all, just a filesystem part of the way in.
+    let (_t, p) = Tmp::new("latefs", &[shifted(&jfs2(2048), 5 << 20)]);
+    let s = Set::open(&p, &Options::default()).unwrap();
+    check_jfs2(fs_of(&s, "scan_500000"));
+}
+
 #[test]
 fn striped_volume() {
     let data = pattern(9, 4 * PP);

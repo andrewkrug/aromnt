@@ -2,17 +2,15 @@
 
 use crate::{print_deleted, print_info};
 use anyhow::{bail, ensure, Context, Result};
-use aromnt::dev::{Dev, FileDev};
 use aromnt::fusefs;
 use aromnt::lvm::hex;
-use aromnt::volumes::{identify, Content, Options, Set};
+use aromnt::volumes::{Content, Options, Set, Source};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ROOT: &str = "/mnt";
@@ -49,13 +47,13 @@ pub fn run(sources: &[PathBuf], dir: Option<PathBuf>) -> Result<()> {
 
     let disks = if sources.is_empty() { attached_disks()? } else { sources.to_vec() };
     // Disks of one volume group belong together; a bare filesystem stands alone.
-    let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Vec<Source>> = BTreeMap::new();
     for d in disks {
         match examine(&d) {
-            Ok((what, id)) => {
+            Ok((what, found)) => {
                 writeln!(out, "{}: {what}{}", d.display(), describe(&d))?;
-                if let Some(id) = id {
-                    groups.entry(id).or_default().push(d);
+                if let Some((id, source)) = found {
+                    groups.entry(id).or_default().push(source);
                 }
             }
             Err(e) => writeln!(out, "{}: SKIPPED: {e:#}", d.display())?,
@@ -67,7 +65,7 @@ pub fn run(sources: &[PathBuf], dir: Option<PathBuf>) -> Result<()> {
 
     let (mut mounted, mut failed) = (vec![], 0);
     for (id, disks) in groups {
-        match one(&id, &disks, &dir, &mut out) {
+        match one(&id, disks, &dir, &mut out) {
             Ok(Some(at)) => mounted.push(at),
             Ok(None) => {}
             Err(e) => {
@@ -90,10 +88,10 @@ pub fn run(sources: &[PathBuf], dir: Option<PathBuf>) -> Result<()> {
 }
 
 /// Report on and mount one volume group or bare filesystem.
-fn one(id: &str, disks: &[PathBuf], dir: &Path, out: &mut Report) -> Result<Option<PathBuf>> {
-    let shown: Vec<String> = disks.iter().map(|d| d.display().to_string()).collect();
+fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Option<PathBuf>> {
+    let shown: Vec<String> = disks.iter().map(|d| d.path.display().to_string()).collect();
     writeln!(out, "\n{}", shown.join(" "))?;
-    let mut set = Set::open(disks, &Options::default())?;
+    let mut set = Set::from_sources(disks, &Options::default())?;
     eprintln!("searching for deleted files; this reads every inode and can take a while");
     set.find_deleted();
 
@@ -155,7 +153,7 @@ fn attached_disks() -> Result<Vec<PathBuf>> {
 
 /// What is on this disk, and which group it belongs to if it is an AIX one.
 /// AIX disks are set read-only in the kernel; nothing else is changed.
-fn examine(p: &Path) -> Result<(String, Option<String>)> {
+fn examine(p: &Path) -> Result<(String, Option<(String, Source)>)> {
     let block = fs::metadata(p)?.file_type().is_block_device();
     // O_EXCL fails if the disk or a partition of it is mounted or otherwise claimed.
     // A disk that is now used by this system can still carry an old AIX label, and
@@ -163,22 +161,34 @@ fn examine(p: &Path) -> Result<(String, Option<String>)> {
     let claim = if block {
         match OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(p) {
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
-                return Ok(("in use by this system, left alone".into(), None))
+                let by: Vec<String> = sysfs(p)
+                    .and_then(|d| Ok(fs::read_dir(d.join("holders"))?))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| format!("/dev/{}", e.file_name().to_string_lossy()))
+                    .collect();
+                let by = if by.is_empty() { String::new() } else { format!(" (by {})", by.join(", ")) };
+                return Ok((format!("in use by this system{by}, left alone"), None));
             }
             r => Some(r?),
         }
     } else {
         None
     };
-    let dev: Dev = Arc::new(FileDev::open(p)?);
-    let size = dev.size() >> 20;
-    let (what, id) = match identify(&dev)? {
-        Content::Pv(r) => ("AIX physical volume", hex(&r.vgid)),
-        Content::Fs => {
-            let full = p.canonicalize()?.to_string_lossy().into_owned();
-            ("AIX filesystem without LVM", full.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
+    let src = Source::open(p, &Options::default())?;
+    let size = (src.offset + src.dev.size()) >> 20;
+    let full = p.canonicalize()?.to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    let (what, id) = match &src.content {
+        Content::Pv(r) if src.offset > 0 => {
+            (format!("AIX physical volume starting at byte {:#x}", src.offset), hex(&r.vgid))
         }
-        Content::Other => return Ok((format!("{size} MiB, not AIX, left alone"), None)),
+        Content::Pv(r) => ("AIX physical volume".into(), hex(&r.vgid)),
+        Content::Fs => ("AIX filesystem without LVM".into(), full),
+        Content::Found(at) => (format!("{} AIX filesystems found by searching", at.len()), full),
+        Content::Other => {
+            return Ok((format!("{size} MiB, searched, nothing from AIX found, left alone"), None))
+        }
     };
     let state = match &claim {
         None => "opened read-only".to_string(),
@@ -187,7 +197,7 @@ fn examine(p: &Path) -> Result<(String, Option<String>)> {
             Err(e) => format!("WARNING: could not be set read-only in the kernel ({e:#})"),
         },
     };
-    Ok((format!("{size} MiB, {what}, {state}"), Some(id)))
+    Ok((format!("{size} MiB, {what}, {state}"), Some((id, src))))
 }
 
 /// Like `blockdev --setro`, for the disk and any partitions the kernel found on it.

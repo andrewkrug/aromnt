@@ -5,8 +5,9 @@ use crate::dev::{Dev, FileDev, ReadAt, Slice};
 use crate::fs::Fs;
 use crate::{jfs1, jfs2, lvm};
 use anyhow::{ensure, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub struct Volume {
     pub name: String,
@@ -48,10 +49,12 @@ pub enum Content {
     Pv(lvm::PvRecord),
     /// A JFS or JFS2 filesystem without LVM.
     Fs,
+    /// Filesystems found by searching, at these byte offsets.
+    Found(Vec<u64>),
     Other,
 }
 
-pub fn identify(dev: &Dev) -> Result<Content> {
+fn identify(dev: &Dev) -> Result<Content> {
     Ok(match lvm::read_pv(&**dev)? {
         Some(r) => Content::Pv(r),
         None if jfs2::probe(&**dev) || jfs1::probe(&**dev) => Content::Fs,
@@ -59,35 +62,160 @@ pub fn identify(dev: &Dev) -> Result<Content> {
     })
 }
 
-impl Set {
-    pub fn open(paths: &[PathBuf], opt: &Options) -> Result<Self> {
-        let mut set = Self::default();
-        let mut disks: Vec<(String, Dev, lvm::PvRecord)> = vec![];
-        for p in paths {
-            let dev: Dev = Arc::new(FileDev::open(p)?);
-            let shown = p.display().to_string();
-            if opt.scan {
-                set.scan(&shown, &dev)?;
-            } else if let Some(rec) = lvm::read_pv(&*dev)? {
-                set.report.push(format!(
-                    "{shown}: AIX physical volume, PVID {}, VGID {}, PV #{}, LVM version {}",
-                    lvm::pvid(&rec.pvid),
-                    lvm::hex(&rec.vgid),
-                    rec.pv_num,
-                    rec.version
+/// A disk or image, and what is on it.
+pub struct Source {
+    pub path: PathBuf,
+    /// Starts at the AIX disk, which may be some way into the device.
+    pub dev: Dev,
+    pub offset: u64,
+    pub content: Content,
+    notes: Vec<String>,
+}
+
+impl Source {
+    /// Looks at the start of the device, and if nothing from AIX is there, searches it.
+    pub fn open(path: &Path, opt: &Options) -> Result<Self> {
+        let dev: Dev = Arc::new(FileDev::open(path)?);
+        let mut s = Self { path: path.into(), dev, offset: 0, content: Content::Other, notes: vec![] };
+        if !opt.scan {
+            s.content = identify(&s.dev)?;
+        }
+        if matches!(s.content, Content::Other) {
+            let hits = search(&s.dev, &path.display().to_string(), !opt.scan);
+            s.notes = hits.notes;
+            if let Some((at, rec)) = hits.pv {
+                s.notes.push(format!(
+                    "  AIX physical volume found at byte offset {at:#x}; search stopped there"
                 ));
-                if disks.iter().any(|d| d.2.pvid == rec.pvid) {
-                    set.report
-                        .push(format!("  WARNING: {shown} has the same PVID as an earlier disk; ignored"));
+                if !hits.fs.is_empty() {
+                    s.notes.push(format!(
+                        "  WARNING: {} filesystems before that offset are not shown; use --scan for them",
+                        hits.fs.len()
+                    ));
+                }
+                s.dev = Arc::new(Slice { inner: s.dev.clone(), start: at, len: s.dev.size() - at });
+                s.offset = at;
+                s.content = Content::Pv(rec);
+            } else if !hits.fs.is_empty() {
+                s.content = Content::Found(hits.fs);
+            }
+        }
+        Ok(s)
+    }
+}
+
+#[derive(Default)]
+struct Hits {
+    pv: Option<(u64, lvm::PvRecord)>,
+    fs: Vec<u64>,
+    notes: Vec<String>,
+}
+
+/// Read a device from the start, looking for signatures at every sector: AIX LVM labels
+/// (if `want_pv`; the first good one ends the search) and pairs of JFS/JFS2 superblocks.
+fn search(dev: &Dev, shown: &str, want_pv: bool) -> Hits {
+    const CHUNK: u64 = 4 << 20;
+    // (magic offset, backup offset)
+    const JFS2: (u64, u64) = (0x8000, 0xF000);
+    const JFS1: (u64, u64) = (0x1000, 0x1F000);
+    let mut hits = Hits::default();
+    hits.notes.push(format!("{shown}: searched {} MiB for AIX signatures", dev.size() >> 20));
+    let (mut pos, mut bad, mut labels) = (0, 0u64, 0);
+    let (start, mut shown_at) = (Instant::now(), Instant::now());
+    while pos < dev.size() {
+        if shown_at.elapsed() >= Duration::from_secs(5) {
+            shown_at = Instant::now();
+            eprintln!(
+                "searching {shown}: {}% of {} GiB, {} MiB/s",
+                pos * 100 / dev.size(),
+                dev.size() >> 30,
+                (pos >> 20) / start.elapsed().as_secs().max(1)
+            );
+        }
+        let len = CHUNK.min(dev.size() - pos);
+        let buf = match dev.read_vec(pos, len as usize) {
+            Ok(b) => b,
+            Err(_) => {
+                bad += len;
+                pos += len;
+                continue;
+            }
+        };
+        for (i, s) in buf.as_chunks::<512>().0.iter().enumerate() {
+            let at = pos + i as u64 * 512;
+            let (primary, backup) = match &s[..4] {
+                b"_LVM" if want_pv => {
+                    if let Some(pv) = lvm::pv_around(dev, at) {
+                        hits.pv = Some(pv);
+                        return hits;
+                    }
+                    labels += 1;
                     continue;
                 }
-                disks.push((shown, dev, rec));
-            } else if let Some(fs) = open_fs(&dev) {
-                let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-                set.report.push(format!("{shown}: bare filesystem, no LVM"));
-                set.add(stem.trim_start_matches('.').to_string(), dev, Some(fs), vec![]);
+                b"J2FS" => JFS2,
+                [0x43, 0x21, 0x87, 0x65] | [0x65, 0x87, 0x21, 0x43] => JFS1,
+                _ => continue,
+            };
+            let Some(start) = at.checked_sub(primary) else { continue };
+            if !dev.read_vec(start + backup, 4).is_ok_and(|b| b == s[..4]) {
+                continue;
+            }
+            let part: Dev = Arc::new(Slice { inner: dev.clone(), start, len: dev.size() - start });
+            if matches!(open_fs(&part), Some(Ok(_))) {
+                hits.fs.push(start);
             } else {
-                set.report.push(format!("{shown}: no AIX LVM record or JFS/JFS2 superblock (try --scan)"));
+                hits.notes.push(format!("  superblock at {at:#x}, but no usable filesystem there"));
+            }
+        }
+        pos += len;
+    }
+    if labels > 0 {
+        hits.notes
+            .push(format!("  WARNING: {labels} AIX LVM labels ignored: nothing else of a disk around them"));
+    }
+    if bad > 0 {
+        hits.notes.push(format!("  WARNING: {bad} bytes were in unreadable chunks and not searched"));
+    }
+    hits
+}
+
+impl Set {
+    pub fn open(paths: &[PathBuf], opt: &Options) -> Result<Self> {
+        let sources = paths.iter().map(|p| Source::open(p, opt)).collect::<Result<_>>()?;
+        Self::from_sources(sources, opt)
+    }
+
+    pub fn from_sources(sources: Vec<Source>, opt: &Options) -> Result<Self> {
+        let mut set = Self::default();
+        let mut disks: Vec<(String, Dev, lvm::PvRecord)> = vec![];
+        for Source { path, dev, content, notes, .. } in sources {
+            let shown = path.display().to_string();
+            set.report.extend(notes);
+            match content {
+                Content::Pv(rec) => {
+                    set.report.push(format!(
+                        "{shown}: AIX physical volume, PVID {}, VGID {}, PV #{}, LVM version {}",
+                        lvm::pvid(&rec.pvid),
+                        lvm::hex(&rec.vgid),
+                        rec.pv_num,
+                        rec.version
+                    ));
+                    if disks.iter().any(|d| d.2.pvid == rec.pvid) {
+                        set.report.push(format!(
+                            "  WARNING: {shown} has the same PVID as an earlier disk; ignored"
+                        ));
+                        continue;
+                    }
+                    disks.push((shown, dev, rec));
+                }
+                Content::Fs => {
+                    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                    set.report.push(format!("{shown}: bare filesystem, no LVM"));
+                    let fs = open_fs(&dev);
+                    set.add(stem.trim_start_matches('.').to_string(), dev, fs, vec![]);
+                }
+                Content::Found(at) => set.add_found(&dev, &at),
+                Content::Other => set.report.push(format!("{shown}: nothing from AIX found")),
             }
         }
 
@@ -103,7 +231,9 @@ impl Set {
                     set.report.push(format!("VG {}: cannot read the descriptor area: {e:#}", lvm::hex(&id)));
                     set.report.push("  falling back to scanning for filesystems".into());
                     for d in &members {
-                        set.scan(&d.0, &d.1)?;
+                        let hits = search(&d.1, &d.0, false);
+                        set.report.extend(hits.notes);
+                        set.add_found(&d.1, &hits.fs);
                     }
                 }
             }
@@ -151,6 +281,13 @@ impl Set {
                     }
                     let dev: Dev = Arc::new(d);
                     let fs = open_fs(&dev);
+                    if fs.is_none() && matches!(lvm::read_pv(&*dev), Ok(Some(_))) {
+                        notes.push(format!(
+                            "holds a whole AIX disk, as a VIOS does for its clients: mount this, then \
+                             run aromnt on _raw/{}.img",
+                            lv.name
+                        ));
+                    }
                     self.add(lv.name.clone(), dev, fs, notes);
                 }
                 Err(e) => self.report.push(format!("  WARNING: LV {} skipped: {e:#}", lv.name)),
@@ -169,59 +306,23 @@ impl Set {
         self.volumes.push(Volume { name: unique, dev, fs, notes, deleted: vec![] });
     }
 
-    /// Look for primary/secondary superblock pairs anywhere on the disk.
-    fn scan(&mut self, shown: &str, dev: &Dev) -> Result<()> {
-        const CHUNK: u64 = 4 << 20;
-        self.report.push(format!("{shown}: scanning {} MiB for filesystems", dev.size() >> 20));
-        // (magic offset, backup offset)
-        const JFS2: (u64, u64) = (0x8000, 0xF000);
-        const JFS1: (u64, u64) = (0x1000, 0x1F000);
-        let (mut pos, mut bad) = (0, 0u64);
-        while pos < dev.size() {
-            let len = CHUNK.min(dev.size() - pos);
-            let buf = match dev.read_vec(pos, len as usize) {
-                Ok(b) => b,
-                Err(_) => {
-                    bad += len;
-                    pos += len;
-                    continue;
-                }
-            };
-            for (i, s) in buf.as_chunks::<512>().0.iter().enumerate() {
-                let (primary, backup) = match &s[..4] {
-                    b"J2FS" => JFS2,
-                    [0x43, 0x21, 0x87, 0x65] | [0x65, 0x87, 0x21, 0x43] => JFS1,
-                    _ => continue,
-                };
-                let at = pos + i as u64 * 512;
-                let Some(start) = at.checked_sub(primary) else { continue };
-                if !dev.read_vec(start + backup, 4).is_ok_and(|b| b == s[..4]) {
-                    continue;
-                }
-                let part: Dev = Arc::new(Slice { inner: dev.clone(), start, len: dev.size() - start });
-                let Some(Ok(fs)) = open_fs(&part) else {
-                    self.report.push(format!("  superblock at {at:#x}, but no usable filesystem there"));
-                    continue;
-                };
-                let len = fs.size().min(dev.size() - start);
-                let part: Dev = Arc::new(Slice { inner: dev.clone(), start, len });
-                let fs = open_fs(&part);
-                self.report.push(format!("  filesystem at byte offset {start:#x}"));
-                self.add(
-                    format!("scan_{start:x}"),
-                    part,
-                    fs,
-                    vec!["found by scanning: assumes the LV is contiguous on this disk; files in \
-                          a relocated part would read as WRONG DATA, not as errors"
-                        .into()],
-                );
-            }
-            pos += len;
+    fn add_found(&mut self, dev: &Dev, offsets: &[u64]) {
+        for &start in offsets {
+            let part = |len| -> Dev { Arc::new(Slice { inner: dev.clone(), start, len }) };
+            let rest = dev.size() - start;
+            let Some(Ok(fs)) = open_fs(&part(rest)) else { continue };
+            let part = part(fs.size().min(rest));
+            let fs = open_fs(&part);
+            self.report.push(format!("  filesystem at byte offset {start:#x}"));
+            self.add(
+                format!("scan_{start:x}"),
+                part,
+                fs,
+                vec!["found by scanning: assumes the LV is contiguous on this disk; files in \
+                      a relocated part would read as WRONG DATA, not as errors"
+                    .into()],
+            );
         }
-        if bad > 0 {
-            self.report.push(format!("  WARNING: {bad} bytes were in unreadable chunks and not scanned"));
-        }
-        Ok(())
     }
 
     /// Search every readable filesystem for deleted files.

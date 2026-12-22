@@ -4,7 +4,7 @@
 //! `block/partitions/aix.c`. Scalable VGs use an undocumented VGDA and are
 //! rejected here; callers fall back to scanning for filesystems.
 
-use crate::dev::{be16, be32, text, Dev, ReadAt};
+use crate::dev::{be16, be32, text, Dev, ReadAt, Slice};
 use anyhow::{bail, ensure, Result};
 use std::collections::BTreeMap;
 
@@ -53,6 +53,25 @@ pub fn read_pv(dev: &dyn ReadAt) -> Result<Option<PvRecord>> {
         }
     }
     Ok(None)
+}
+
+/// The physical volume that a label found at byte `at` belongs to, with its byte offset.
+/// A lone label proves little, so the boot record or the other label must be in place too.
+pub fn pv_around(dev: &Dev, at: u64) -> Option<(u64, PvRecord)> {
+    // "IBMA" in EBCDIC starts the boot record.
+    const IBMA: [u8; 4] = [0xc9, 0xc2, 0xd4, 0xc1];
+    let has = |o: u64, m: &[u8]| dev.read_vec(o, 4).is_ok_and(|b| b == m);
+    for psn in [PSN_LVM_REC, PSN_LVM_BACKUP] {
+        let Some(start) = at.checked_sub(psn * SECTOR) else { continue };
+        let other = PSN_LVM_REC + PSN_LVM_BACKUP - psn;
+        if has(start, &IBMA) || has(start + other * SECTOR, b"_LVM") {
+            let part = Slice { inner: dev.clone(), start, len: dev.size() - start };
+            if let Ok(Some(rec)) = read_pv(&part) {
+                return Some((start, rec));
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug)]

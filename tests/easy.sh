@@ -17,7 +17,9 @@ ro() { [ "$(blockdev --getro "$1")" = "$2" ] || fail "$3"; }
 cp "$img/disk0.img" "$img/disk1.img" "$w"
 before=$(cat "$w"/disk*.img | sha256sum)
 loop "$w/disk0.img"; a=$l
-loop "$w/disk1.img"; b=$l
+# This disk has 1 MiB of something else in front.
+truncate -s 1M "$w/late.img"; cat "$w/disk1.img" >>"$w/late.img"
+loop "$w/late.img"; b=$l
 # A Linux filesystem in use here, on a disk that still has an old AIX label.
 # Give live.img, an ext4 image, where mkfs.ext4 is not available.
 if [ -f "$img/live.img" ]; then cp "$img/live.img" "$w"; else
@@ -36,6 +38,7 @@ ro "$c" 0 "a disk in use was changed"
 ro "$d" 0 "a non-AIX disk was changed"
 touch "$w/live/x" || fail "the live filesystem is no longer writable"
 grep -q "^$c: in use" "$w/r1/report.txt" || fail "busy disk not reported"
+grep -q "^$b: .*starting at byte 0x100000, set read-only" "$w/r1/report.txt" || fail "offset disk not found"
 grep -q "^aromnt:.* /mnt/aix-vg1 fuse.*ro,nosuid,nodev,noexec" /proc/mounts || fail "not mounted"
 [ "$(sha256sum </mnt/aix-vg1/hd1/hello)" = "$("$bin" cat hd1:/hello "$a" "$b" 2>/dev/null | sha256sum)" ] || fail contents
 [ "$(cd /mnt/aix-vg1/_deleted && echo *)" = "hd1 hd2" ] || fail "deleted files not mounted"

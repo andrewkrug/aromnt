@@ -23,7 +23,11 @@ built, run `gh attestation verify FILE --repo andrewkrug/aromnt`. The RPMs are n
     sudo aromnt --easy                          # every attached disk
     sudo aromnt --easy disk0.img disk1.img      # or just these disks or images
 
-This checks every attached disk and, for those with AIX data on them:
+This checks every attached disk and, for those with AIX data on them, does the steps below.
+If a disk does not start with an AIX label, all of it is searched for one, or for JFS/JFS2
+filesystems. That reads the whole disk, with progress shown; name the disks you want, as in
+the second line, to avoid searching others.
+
 
 1. sets them read-only in the kernel (as `blockdev --setro`; it lasts until reboot or detach),
 2. writes a report, and a list of deleted files for each filesystem, to
@@ -32,7 +36,7 @@ This checks every attached disk and, for those with AIX data on them:
    `_deleted/`: `/mnt/aix-rootvg`, `/mnt/aix-vg1` and so on. AIX does not store VG names on
    the disk; the report shows which disks each one is.
 
-Disks that this system is using, or that hold nothing from AIX, are listed and left alone.
+Disks that this system is using, or that hold nothing from AIX, are listed and not changed.
 Every inode is read, so large disks take a while. Only root can see the mounts. They do not
 come back after a reboot; run it again. To unmount: `umount /mnt/aix-*`.
 
@@ -58,7 +62,7 @@ Without mounting: `aromnt ls hd4:/etc DISK...`, `aromnt cat hd4:/etc/passwd DISK
 | Option | |
 |---|---|
 | `--mirror N` | read only mirror copy N, to compare copies |
-| `--scan` | ignore LVM and search for filesystems |
+| `--scan` | ignore LVM and search for filesystems (without it, a disk is only searched if nothing from AIX is at its start) |
 | `--allow-other` | (mount) let other users see the files |
 
 ## Install with Ansible
