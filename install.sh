@@ -33,7 +33,7 @@ main() {
     file=aromnt-$ver-1.$arch.rpm
   else
     file=aromnt-$ver-$arch.tar.gz
-    command -v tar >/dev/null && command -v gzip >/dev/null || die "tar and gzip are needed"
+    for c in tar gzip; do command -v "$c" >/dev/null || die "$c is needed"; done
   fi
 
   tmp=$(mktemp -d)
