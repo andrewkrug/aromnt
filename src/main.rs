@@ -1,5 +1,5 @@
 use anyhow::{anyhow, bail, Result};
-use aromnt::deleted::Data;
+use aromnt::deleted::{Data, Deleted};
 use aromnt::fs::{Attr, Fs, S_IFMT};
 use aromnt::volumes::{Options, Set};
 use clap::{Args, Parser, Subcommand};
@@ -7,15 +7,25 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+mod easy;
+
 /// Read-only access to AIX disks (LVM, JFS, JFS2) for forensic analysis.
 ///
 /// Sources are block devices or raw images. Give every disk of a volume group.
 /// Sources are only ever opened for reading and journals are never replayed.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, arg_required_else_help = true, args_conflicts_with_subcommands = true)]
 struct Cli {
+    /// Do everything: find attached AIX disks (or use those given), set them read-only,
+    /// write a report and lists of deleted files, and leave them mounted in /mnt/aix-*
+    #[arg(long, value_name = "DISK", num_args = 0..)]
+    easy: Option<Vec<PathBuf>>,
+    /// Where --easy writes its report; must not exist [default: ./aromnt-report-TIME]
+    #[arg(long, value_name = "DIR", requires = "easy")]
+    report_dir: Option<PathBuf>,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Args)]
@@ -107,6 +117,35 @@ fn print_info(set: &Set, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+fn print_deleted(files: &[Deleted], out: &mut dyn Write) -> Result<()> {
+    writeln!(
+        out,
+        "{:>10} {:>6} {:>6} {:>14} {:>11} {:<28} name",
+        "inode", "mode", "uid", "size", "ctime", "data"
+    )?;
+    for d in files {
+        let data = match &d.data {
+            Data::Lost(why) => format!("lost: {why}"),
+            Data::Mapped { reused: 0, .. } => "no reuse seen".into(),
+            Data::Mapped { bytes, reused } => format!("REUSED {reused} of {bytes}"),
+        };
+        let names: Vec<String> =
+            d.names.iter().map(|(p, n)| format!("{} (in dir #{p})", n.escape_ascii())).collect();
+        let a = &d.attr;
+        writeln!(
+            out,
+            "{:>10} {:06o} {:>6} {:>14} {:>11} {data:<28} {}",
+            a.ino,
+            a.mode,
+            a.uid,
+            a.size,
+            a.ctime.sec,
+            if names.is_empty() { "?".into() } else { names.join(" or ") }
+        )?;
+    }
+    Ok(())
+}
+
 fn target(set: &Set, t: &str) -> Result<(Arc<dyn Fs>, u64)> {
     let (vol, path) = t.split_once(':').ok_or_else(|| anyhow!("expected VOLUME:/path, got {t:?}"))?;
     let fs = match &set.get(vol)?.fs {
@@ -146,8 +185,15 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<()> {
+    let cli = Cli::parse();
+    if let Some(disks) = cli.easy {
+        #[cfg(target_os = "linux")]
+        return easy::run(&disks, cli.report_dir);
+        #[cfg(not(target_os = "linux"))]
+        bail!("--easy is only supported on Linux (given {} disks, {:?})", disks.len(), cli.report_dir);
+    }
     let mut out = std::io::stdout().lock();
-    match Cli::parse().cmd {
+    match cli.cmd.ok_or_else(|| anyhow!("nothing to do; see --help"))? {
         Cmd::Info(s) => print_info(&open(&s)?, &mut out)?,
         Cmd::Ls { target: t, src } => {
             let (fs, ino) = target(&open(&src)?, &t)?;
@@ -176,31 +222,7 @@ fn run() -> Result<()> {
             for n in &found.notes {
                 eprintln!("note: {n}");
             }
-            writeln!(
-                out,
-                "{:>10} {:>6} {:>6} {:>14} {:>11} {:<28} name",
-                "inode", "mode", "uid", "size", "ctime", "data"
-            )?;
-            for d in &found.files {
-                let data = match &d.data {
-                    Data::Lost(why) => format!("lost: {why}"),
-                    Data::Mapped { reused: 0, .. } => "no reuse seen".into(),
-                    Data::Mapped { bytes, reused } => format!("REUSED {reused} of {bytes}"),
-                };
-                let names: Vec<String> =
-                    d.names.iter().map(|(p, n)| format!("{} (in dir #{p})", n.escape_ascii())).collect();
-                let a = &d.attr;
-                writeln!(
-                    out,
-                    "{:>10} {:06o} {:>6} {:>14} {:>11} {data:<28} {}",
-                    a.ino,
-                    a.mode,
-                    a.uid,
-                    a.size,
-                    a.ctime.sec,
-                    if names.is_empty() { "?".into() } else { names.join(" or ") }
-                )?;
-            }
+            print_deleted(&found.files, &mut out)?;
         }
         Cmd::Cat { target: t, src } => {
             let (fs, ino) = target(&open(&src)?, &t)?;
@@ -238,7 +260,7 @@ fn run() -> Result<()> {
             if set.volumes.is_empty() {
                 bail!("nothing to mount");
             }
-            aromnt::fusefs::mount(set, &mountpoint, allow_other)?;
+            aromnt::fusefs::mount(set, &mountpoint, allow_other, "aromnt")?;
         }
         #[cfg(not(target_os = "linux"))]
         Cmd::Mount { .. } => bail!("mounting is only supported on Linux"),

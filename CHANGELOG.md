@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 (2026-12-22)
+
+Still experimental: not yet validated on a real AIX disk.
+
+- `aromnt --easy`: find attached AIX disks, set them read-only, write a report and lists of
+  deleted files, and leave them mounted in `/mnt/aix-*`
+
 ## 0.1.0 (2026-12-22)
 
 First version. Experimental: not yet validated on a real AIX disk.

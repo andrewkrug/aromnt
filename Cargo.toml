@@ -1,6 +1,6 @@
 [package]
 name = "aromnt"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Read-only access to AIX disks (LVM, JFS, JFS2) on Linux for forensic analysis"
 license = "Apache-2.0"

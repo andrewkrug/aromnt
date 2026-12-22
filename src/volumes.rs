@@ -43,6 +43,22 @@ fn open_fs(dev: &Dev) -> Option<Result<Arc<dyn Fs>>> {
     }
 }
 
+pub enum Content {
+    /// A disk of a volume group.
+    Pv(lvm::PvRecord),
+    /// A JFS or JFS2 filesystem without LVM.
+    Fs,
+    Other,
+}
+
+pub fn identify(dev: &Dev) -> Result<Content> {
+    Ok(match lvm::read_pv(&**dev)? {
+        Some(r) => Content::Pv(r),
+        None if jfs2::probe(&**dev) || jfs1::probe(&**dev) => Content::Fs,
+        None => Content::Other,
+    })
+}
+
 impl Set {
     pub fn open(paths: &[PathBuf], opt: &Options) -> Result<Self> {
         let mut set = Self::default();

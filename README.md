@@ -18,6 +18,27 @@ without internet access, copy a file from the
 [releases page](https://github.com/andrewkrug/aromnt/releases); to check where it was
 built, run `gh attestation verify FILE --repo andrewkrug/aromnt`. The RPMs are not signed.
 
+## Easy mode
+
+    sudo aromnt --easy                          # every attached disk
+    sudo aromnt --easy disk0.img disk1.img      # or just these disks or images
+
+This checks every attached disk and, for those with AIX data on them:
+
+1. sets them read-only in the kernel (as `blockdev --setro`; it lasts until reboot or detach),
+2. writes a report, and a list of deleted files for each filesystem, to
+   `./aromnt-report-TIME/` (`--report-dir DIR` to choose),
+3. leaves each volume group mounted read-only in the background, with deleted files under
+   `_deleted/`: `/mnt/aix-rootvg`, `/mnt/aix-vg1` and so on. AIX does not store VG names on
+   the disk; the report shows which disks each one is.
+
+Disks that this system is using, or that hold nothing from AIX, are listed and left alone.
+Every inode is read, so large disks take a while. Only root can see the mounts. They do not
+come back after a reboot; run it again. To unmount: `umount /mnt/aix-*`.
+
+A kernel read-only flag is not a write blocker: use one if you have it. The report contains
+names and IDs from the disks, so treat it as evidence.
+
 ## Use
 
     blockdev --setro /dev/sdb /dev/sdc          # or use a write blocker, or images
@@ -111,6 +132,7 @@ disk whose contents you know: compare hashes, sizes and all timestamps with `ist
     cargo test          # readers, LVM, corruption fuzzing; runs on macOS too
     AROMNT_OUT=/tmp/s cargo test --test images -- --ignored   # write sample disks
     tests/fuse.sh dist/aromnt-x86_64 /tmp/s                   # as root on Linux
+    tests/easy.sh dist/aromnt-x86_64 /tmp/s                   # the same, uses loop devices
     scripts/package.sh  # tarballs, RPMs and SHA256SUMS in dist/, after build.sh
 
 To release, update the version in `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md`, then push a

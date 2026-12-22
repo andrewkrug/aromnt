@@ -368,8 +368,19 @@ impl Filesystem for Aix {
     }
 }
 
+const BLKROSET: u32 = 0x125d;
+pub const BLKROGET: u32 = 0x125e;
+
+/// Make the kernel refuse writes to a block device, as `blockdev --setro` does.
+pub fn set_read_only(f: &std::fs::File) -> Result<()> {
+    let on: c_int = 1;
+    // SAFETY: BLKROSET reads one int through the pointer.
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), BLKROSET as _, &on) };
+    anyhow::ensure!(r == 0, "BLKROSET: {}", std::io::Error::last_os_error());
+    Ok(())
+}
+
 pub fn is_writable_block_device(p: &Path) -> bool {
-    const BLKROGET: u32 = 0x125e;
     let Ok(f) = std::fs::File::open(p) else { return false };
     if !f.metadata().is_ok_and(|m| m.file_type().is_block_device()) {
         return false;
@@ -379,7 +390,8 @@ pub fn is_writable_block_device(p: &Path) -> bool {
     unsafe { libc::ioctl(f.as_raw_fd(), BLKROGET as _, &mut ro) == 0 && ro == 0 }
 }
 
-pub fn mount(set: Set, at: &Path, allow_other: bool) -> Result<()> {
+/// `source` is the device name shown in /proc/mounts.
+pub fn mount(set: Set, at: &Path, allow_other: bool, source: &str) -> Result<()> {
     let at = at.canonicalize().with_context(|| format!("mountpoint {}", at.display()))?;
     let mut opts = vec![
         MountOption::RO,
@@ -387,7 +399,7 @@ pub fn mount(set: Set, at: &Path, allow_other: bool) -> Result<()> {
         MountOption::NoDev,
         MountOption::NoExec,
         MountOption::NoAtime,
-        MountOption::FSName("aromnt".into()),
+        MountOption::FSName(source.into()),
         MountOption::Subtype("aromnt".into()),
     ];
     if allow_other {
