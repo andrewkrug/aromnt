@@ -38,7 +38,7 @@ touch "$w/live/x" || fail "the live filesystem is no longer writable"
 grep -q "^$c: in use" "$w/r1/report.txt" || fail "busy disk not reported"
 grep -q "^aromnt:.* /mnt/aix-vg1 fuse.*ro,nosuid,nodev,noexec" /proc/mounts || fail "not mounted"
 [ "$(sha256sum </mnt/aix-vg1/hd1/hello)" = "$("$bin" cat hd1:/hello "$a" "$b" 2>/dev/null | sha256sum)" ] || fail contents
-[ "$(ls /mnt/aix-vg1/_deleted | xargs)" = "hd1 hd2" ] || fail "deleted files not mounted"
+[ "$(cd /mnt/aix-vg1/_deleted && echo *)" = "hd1 hd2" ] || fail "deleted files not mounted"
 grep -q single "$w/r1/aix-vg1/deleted-hd2.txt" || fail "deleted list"
 if touch /mnt/aix-vg1/hd1/new 2>/dev/null; then fail "write succeeded"; fi
 
