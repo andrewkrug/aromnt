@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (2026-12-22)
+
+- Documentation only: using SAN LUNs, and what to do when one does not mount
+
 ## 0.3.0 (2026-12-22)
 
 - A disk with no AIX label at its start is searched for one, or for filesystems, so AIX disks

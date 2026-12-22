@@ -28,7 +28,6 @@ If a disk does not start with an AIX label, all of it is searched for one, or fo
 filesystems. That reads the whole disk, with progress shown; name the disks you want, as in
 the second line, to avoid searching others.
 
-
 1. sets them read-only in the kernel (as `blockdev --setro`; it lasts until reboot or detach),
 2. writes a report, and a list of deleted files for each filesystem, to
    `./aromnt-report-TIME/` (`--report-dir DIR` to choose),
@@ -42,6 +41,33 @@ come back after a reboot; run it again. To unmount: `umount /mnt/aix-*`.
 
 A kernel read-only flag is not a write blocker: use one if you have it. The report contains
 names and IDs from the disks, so treat it as evidence.
+
+## SAN LUNs
+
+    lsblk -o NAME,SIZE,TYPE,VENDOR,MODEL,WWN                   # which ones are they?
+    sudo aromnt --easy /dev/mapper/LUN1 /dev/mapper/LUN2
+
+Give every LUN of a volume group in one command. Under multipath, use the multipath device,
+not its `sdX` paths. An AIX disk does not have to begin at the start of its LUN: the device is
+searched until an AIX LVM label is found, and that is taken as the start of the disk. The
+search ends at the first label. If there is no label, the whole device is searched and each
+JFS/JFS2 filesystem is mounted as `scan_OFFSET`. That is right only for a filesystem in one
+continuous piece; in any other, files can contain wrong data without an error.
+
+What the report says about a LUN that does not mount:
+
+| Report | Meaning |
+|---|---|
+| in use by this system (by /dev/dm-3) | Something here holds it, usually multipath. Use the device named. If nothing is named, check `lsblk` for a mount. |
+| holds a whole AIX disk | The LUN is from a VIOS, and this LV is a client's disk. Leave it mounted and run `aromnt --easy /mnt/aix-vg1/_raw/LV.img`, with the path from the report. |
+| PV ... MISSING | Another LUN of the volume group was not given. |
+| cannot read the descriptor area | Damaged, or a scalable VG: see [Limits](#limits). |
+| nothing from AIX found | Blank, encrypted, or in a format aromnt does not know. |
+
+If that does not explain it, open an issue with that part of the report and the start of the
+LUN. This only reads, but **the output is data from the disk**, so check it before posting:
+
+    sudo dd if=/dev/mapper/LUN1 bs=64k count=1 | hexdump -C | head -40
 
 ## Use
 
@@ -62,7 +88,7 @@ Without mounting: `aromnt ls hd4:/etc DISK...`, `aromnt cat hd4:/etc/passwd DISK
 | Option | |
 |---|---|
 | `--mirror N` | read only mirror copy N, to compare copies |
-| `--scan` | ignore LVM and search for filesystems (without it, a disk is only searched if nothing from AIX is at its start) |
+| `--scan` | ignore LVM and search the whole disk for filesystems |
 | `--allow-other` | (mount) let other users see the files |
 
 ## Install with Ansible
