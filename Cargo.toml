@@ -1,0 +1,26 @@
+[package]
+name = "aromnt"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only access to AIX disks (LVM, JFS, JFS2) on Linux for forensic analysis"
+license = "GPL-2.0-or-later"
+readme = "README.md"
+keywords = ["aix", "jfs2", "forensics", "fuse", "lvm"]
+categories = ["filesystem", "command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+
+# default-features = false selects fuser's pure-Rust mount path: no libfuse needed
+# on the target machine.
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.16", default-features = false }
+libc = "0.2"
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[profile.test]
+opt-level = 2

@@ -1,0 +1,359 @@
+mod common;
+use aromnt::deleted::{self, Data};
+use aromnt::dev::{Dev, ReadAt};
+use aromnt::fs::*;
+use aromnt::volumes::{Options, Set};
+use aromnt::{jfs1::Jfs1, jfs2::Jfs2, lvm};
+use common::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct Mem(Vec<u8>);
+impl ReadAt for Mem {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        let o = off as usize;
+        anyhow::ensure!(o + buf.len() <= self.0.len(), "past end");
+        buf.copy_from_slice(&self.0[o..o + buf.len()]);
+        Ok(())
+    }
+}
+fn mem(i: Img) -> Dev {
+    Arc::new(Mem(i.0))
+}
+fn slurp(f: &dyn Fs, path: &str) -> Vec<u8> {
+    let m = f.map(f.resolve(path).unwrap()).unwrap();
+    let mut out = vec![];
+    // An odd chunk size exercises unaligned reads.
+    while (out.len() as u64) < m.size {
+        out.extend(m.read(f.dev(), out.len() as u64, 70_001).unwrap());
+    }
+    out
+}
+fn names(f: &dyn Fs, ino: u64) -> Vec<String> {
+    f.readdir(ino).unwrap().into_iter().map(|e| String::from_utf8(e.name).unwrap()).collect()
+}
+
+fn check_jfs2(f: &dyn Fs) {
+    assert_eq!(names(f, 2), ["big", "dir", "hello", "link", "longlink", "prealloc"]);
+    let a = f.stat(4).unwrap();
+    assert_eq!((a.mode, a.nlink, a.uid, a.gid, a.size, a.blocks), (0o100644, 1, 201, 1, 5000, 16));
+    let t = |n: u32| Time { sec: NOW as i64 + n as i64, nsec: 500 + n };
+    assert_eq!((a.atime, a.ctime, a.mtime, a.otime), (t(0), t(1), t(2), Some(t(3))));
+    assert_eq!(slurp(f, "/hello"), pattern(4, 5000));
+    assert_eq!(f.readlink(5).unwrap(), b"dir/hello");
+    assert_eq!(f.readlink(7).unwrap(), "a/".repeat(150).into_bytes());
+    let mut want = pattern(8, 4096);
+    want.resize(8192, 0);
+    assert_eq!(slurp(f, "prealloc"), want);
+    let mut want = vec![];
+    for c in pattern(6, BIG_EXTENTS as usize * 4096).chunks(4096) {
+        want.extend(c);
+        want.extend([0; 4096]);
+    }
+    assert!(slurp(f, "big") == want);
+    assert_eq!(names(f, 32), (0..200).map(dir_name).collect::<Vec<_>>());
+    assert_eq!(f.resolve(&format!("/dir/{}", dir_name(150))).unwrap(), 4);
+    assert_eq!(f.parent(32).unwrap(), 2);
+    assert!(f.stat(9).is_err() && f.stat(5000).is_err() && f.stat(u64::MAX).is_err());
+}
+
+fn check_jfs1(f: &dyn Fs) {
+    assert_eq!(names(f, 2), ["small", "single", "double", "large", "link", "huge", "far"]);
+    assert_eq!(slurp(f, "small"), pattern(17, 4796));
+    assert_eq!(slurp(f, "single"), pattern(18, 100_000));
+    let d = slurp(f, "double");
+    assert_eq!(d.len(), (5 << 20) + 123);
+    assert_eq!(d[..4096], pattern(190, 4096)[..]);
+    assert!(d[4096..(5 << 20) - 4096].iter().all(|&b| b == 0));
+    assert_eq!(d[(5 << 20) - 4096..], pattern(191, 4096 + 123)[..]);
+    let l = slurp(f, "large");
+    assert!(l[..4 << 20].iter().all(|&b| b == 0));
+    assert!(l[4 << 20..] == pattern(20, 200 * 1024)[..]);
+    assert_eq!(f.readlink(21).unwrap(), b"single");
+    let huge = f.resolve("huge").unwrap();
+    assert_eq!(f.stat(huge).unwrap().size, (1 << 32) + 1000);
+    let m = f.map(huge).unwrap();
+    assert_eq!(m.read(f.dev(), 1 << 32, 5000).unwrap(), pattern(22, 1000));
+    assert_eq!(slurp(f, "far"), b"far inode\n");
+    let a = f.stat(17).unwrap();
+    assert_eq!(
+        (a.mode, a.mtime.sec, a.atime.sec, a.ctime.sec),
+        (0o100640, NOW as i64, NOW as i64 + 1, NOW as i64 + 2)
+    );
+}
+
+#[test]
+fn jfs2_reads_everything() {
+    let f = Jfs2::open(mem(jfs2(2048))).unwrap();
+    assert!(f.notes().iter().any(|n| n.contains("NOT replayed")), "{:?}", f.notes());
+    check_jfs2(&f);
+}
+
+#[test]
+fn jfs2_uses_secondary_superblock() {
+    let mut i = jfs2(2048);
+    i.0[0x8000..0x9000].fill(0);
+    check_jfs2(&Jfs2::open(mem(i)).unwrap());
+}
+
+#[test]
+fn jfs1_every_fragment_size() {
+    for frag in [512, 1024, 2048, 4096] {
+        check_jfs1(&Jfs1::open(mem(jfs1(16 << 20, frag))).unwrap());
+    }
+}
+
+#[test]
+fn jfs1_compressed_block_is_an_error_not_garbage() {
+    let mut i = jfs1(16 << 20, 1024);
+    let a = 32 * 4096 + 17 * 128 + 80;
+    i.0[a] |= 0x20; // first, non-final block now claims to be two fragments short
+    let f = Jfs1::open(mem(i)).unwrap();
+    let e = f.map(17).unwrap().read(f.dev(), 0, 10).unwrap_err();
+    assert!(e.to_string().contains("compressed"));
+}
+
+/// Directory bytes from a real AIX JFS2 inode (Xephon "AIX Update" 113, March
+/// 2005, `fsdb` "display 32 a"), after `rm` of its only file, "myfile".
+#[test]
+fn captured_aix_directory_inode() {
+    let mut i = jfs2(2048);
+    let at = 40 * 4096;
+    i.0[at + 224..at + 512].fill(0);
+    #[rustfmt::skip]
+    let cap: [(usize, [u32; 4]); 6] = [
+        (0x0da, [0x00000000, 0x00000000, 0x00000000, 0x00022000]),
+        (0x0ea, [0x00000000, 0x00008300, 0x08010000, 0x00000100]),
+        (0x0fa, [0x00000000, 0x00000200, 0x00000000, 0x0021FF06]),
+        (0x10a, [0x6D796669, 0x6C650000, 0x00000000, 0x00000000]),
+        (0x11a, [0x00000000, 0x00000300, 0x00000000, 0x00000000]),
+        (0x13a, [0x00000000, 0x00000400, 0x00000000, 0x00000000]),
+    ];
+    for (o, w) in cap {
+        for (n, w) in w.into_iter().enumerate() {
+            // Bytes before the directory root belong to the rest of the inode.
+            for (k, b) in w.to_be_bytes().into_iter().enumerate() {
+                if o + n * 4 + k >= 224 {
+                    i.0[at + o + n * 4 + k] = b;
+                }
+            }
+        }
+    }
+    let f = Jfs2::open(mem(Img(i.0.clone()))).unwrap();
+    assert_eq!(f.parent(32).unwrap(), 2);
+    assert_eq!(f.readdir(32).unwrap(), []);
+    // The deleted name and its inode number are recovered from real AIX bytes.
+    assert_eq!(f.scan_dir(32).unwrap().stale, [DirEnt { name: b"myfile".to_vec(), ino: 33 }]);
+
+    // Undo the deletion: count of 1, and the freed slot's reused first two bytes.
+    i.0[at + 0xf1] = 1;
+    i.0[at + 0x100] = 0;
+    let f = Jfs2::open(mem(i)).unwrap();
+    assert_eq!(f.readdir(32).unwrap(), [DirEnt { name: b"myfile".to_vec(), ino: 33 }]);
+}
+
+#[test]
+fn deleted_files() {
+    let mut i = jfs2(2048);
+    let f = Jfs2::open(mem(Img(i.0.clone()))).unwrap();
+    assert!(deleted::find(&f).unwrap().files.is_empty());
+
+    jfs2_delete_big(&mut i);
+    let f = Jfs2::open(mem(Img(i.0.clone()))).unwrap();
+    assert_eq!(names(&f, 2), ["dir", "hello", "link", "longlink", "prealloc"]);
+    let d = deleted::find(&f).unwrap();
+    assert!(d.notes.is_empty(), "{:?}", d.notes);
+    let [d] = &d.files[..] else { panic!("{}", d.files.len()) };
+    assert_eq!((d.attr.ino, &d.names[..]), (6, &[(2, b"big".to_vec())][..]));
+    let bytes = BIG_EXTENTS as u64 * 4096;
+    assert_eq!(d.data, Data::Mapped { bytes, reused: 0 });
+    assert_eq!(d.file_name(), b"6_big");
+    let m = f.map(6).unwrap();
+    assert_eq!(m.read(f.dev(), 0, 4096).unwrap(), pattern(6, 4096));
+
+    // A live file now owns the block after the first data block of "hello".
+    i.p32(32 * 4096 + 4 * 512 + 224 + 32 + 12, 1000);
+    let f = Jfs2::open(mem(i)).unwrap();
+    let d = deleted::find(&f).unwrap();
+    assert_eq!(d.files[0].data, Data::Mapped { bytes, reused: 8192 });
+    assert_eq!(d.files[0].file_name(), b"6_big.REUSED");
+
+    for frag in [512, 4096] {
+        let mut i = jfs1(16 << 20, frag);
+        jfs1_delete_single(&mut i);
+        let f = Jfs1::open(mem(i)).unwrap();
+        assert!(!names(&f, 2).contains(&"single".to_string()));
+        let d = deleted::find(&f).unwrap();
+        assert_eq!(d.files.len(), 1);
+        assert_eq!(d.files[0].file_name(), b"18_single");
+        assert_eq!(d.files[0].data, Data::Mapped { bytes: 100_000, reused: 0 });
+        let m = f.map(18).unwrap();
+        assert_eq!(m.read(f.dev(), 0, 100_000).unwrap(), pattern(18, 100_000));
+    }
+}
+
+struct Tmp(PathBuf);
+impl Tmp {
+    fn new(name: &str, disks: &[Img]) -> (Self, Vec<PathBuf>) {
+        let d = std::env::temp_dir().join(format!("aromnt-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p: Vec<_> = (0..disks.len()).map(|n| d.join(format!("disk{n}.img"))).collect();
+        for (p, i) in p.iter().zip(disks) {
+            std::fs::write(p, &i.0).unwrap();
+        }
+        (Self(d), p)
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn fs_of<'a>(s: &'a Set, n: &str) -> &'a dyn Fs {
+    &**s.get(n).unwrap().fs.as_ref().unwrap().as_ref().unwrap()
+}
+
+#[test]
+fn volume_group_end_to_end() {
+    let disks = sample_vg();
+    let (_t, p) = Tmp::new("vg", &disks);
+    let s = Set::open(&p, &Options::default()).unwrap();
+    assert!(!s.report.iter().any(|l| l.contains("WARNING")), "{:#?}", s.report);
+    check_jfs2(fs_of(&s, "hd1"));
+    check_jfs1(fs_of(&s, "hd2"));
+    let raw = s.get("hd3").unwrap();
+    assert!(raw.fs.is_none());
+    assert!(raw.dev.read_vec(0, 2 * PP).unwrap() == pattern(3, 2 * PP));
+
+    // Second disk only: the mirrored LV is whole, the others report what is missing.
+    let s = Set::open(&p[1..], &Options::default()).unwrap();
+    check_jfs1(fs_of(&s, "hd2"));
+    assert!(s.get("hd3").unwrap().dev.read_vec(0, 512).is_err());
+    assert!(s.get("hd1").unwrap().notes[0].contains("missing"), "{:?}", s.get("hd1").unwrap().notes);
+
+    // Second mirror requested, but only the first disk supplied.
+    let opt = Options { mirror: Some(1), scan: false };
+    let s = Set::open(&p[..1], &opt).unwrap();
+    assert!(s.get("hd2").unwrap().dev.read_vec(0, 512).is_err());
+}
+
+#[test]
+fn damaged_metadata_falls_back() {
+    let mut disks = sample_vg();
+    disks.truncate(1);
+    disks[0].0[7 * 512..8 * 512].fill(0); // backup LVM record
+    disks[0].p32(136 * 512, 1); // first VGDA torn
+    let (_t, p) = Tmp::new("bad", &disks);
+    let s = Set::open(&p, &Options::default()).unwrap();
+    assert!(s.report.iter().any(|l| l.contains("timestamps differ")), "{:#?}", s.report);
+    check_jfs1(fs_of(&s, "hd2"));
+
+    disks[0].p32(2242 * 512, 1); // both gone: scan finds the contiguous LV
+    let (_t, p) = Tmp::new("scan", &disks);
+    let s = Set::open(&p, &Options::default()).unwrap();
+    let v = s.volumes.iter().find(|v| v.name == format!("scan_{:x}", PART1 * 512 + 10 * PP)).unwrap();
+    check_jfs1(&**v.fs.as_ref().unwrap().as_ref().unwrap());
+}
+
+#[test]
+fn striped_volume() {
+    let data = pattern(9, 4 * PP);
+    let map = vec![vec![(0, 1)], vec![(1, 0)], vec![(0, 0)], vec![(1, 2)]];
+    let spec = LvSpec { name: "st", data: &data, map, stripe: Some((16, 2)) };
+    let (_t, p) = Tmp::new("stripe", &vg(&[4, 4], &[spec]));
+    let s = Set::open(&p, &Options::default()).unwrap();
+    let d = &s.get("st").unwrap().dev;
+    assert!(d.read_vec(0, 4 * PP).unwrap() == data);
+    assert!(d.read_vec(65_000, 200_000).unwrap() == data[65_000..265_000]);
+}
+
+/// Damaged evidence is normal: any corruption must give errors, never a panic,
+/// hang or runaway allocation.
+#[test]
+fn corruption_never_panics() {
+    let mut x = 0x9E3779B97F4A7C15u64;
+    let mut rnd = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let walk = |f: &dyn Fs| {
+        for ino in (0..40).chain([2051]) {
+            let _ = f.stat(ino);
+            let _ = f.readdir(ino);
+            let _ = f.parent(ino);
+            let _ = f.readlink(ino);
+            if let Ok(m) = f.map(ino) {
+                let _ = m.read(f.dev(), 0, 65536);
+                let _ = m.read(f.dev(), m.size.saturating_sub(100), 4096);
+            }
+        }
+    };
+    // Regions holding metadata, so that flips matter.
+    let (a, b) = (jfs2(2048).0, jfs1(16 << 20, 1024).0);
+    let j2: Vec<_> = [
+        (0x8000, 256),
+        (11 * 4096 + 16 * 512, 512),
+        (25 * 4096 + 3072, 16),
+        (32 * 4096, 5120),
+        (40 * 4096, 512),
+        (60 * 4096, 12288),
+        (70 * 4096, 32768),
+    ]
+    .into();
+    let j1: Vec<_> =
+        [(0x1000, 64), (32 * 4096, 3072), (200 * 4096, 512), (203 * 4096, 4096), (229 * 4096, 12288)].into();
+    let mut opened = 0;
+    for (img, regions, two) in [(a, j2, true), (b, j1, false)] {
+        let mut img = Mem(img);
+        for _ in 0..1500 {
+            let mut undo = vec![];
+            for _ in 0..1 + rnd(6) {
+                let (o, n) = regions[rnd(regions.len())];
+                let at = o + rnd(n);
+                undo.push((at, img.0[at]));
+                img.0[at] = [0, 0xff, 0x80, rnd(256) as u8][rnd(4)];
+            }
+            let dev: Arc<Mem> = Arc::new(std::mem::replace(&mut img, Mem(vec![])));
+            let f = if two {
+                Jfs2::open(dev.clone()).map(|f| Box::new(f) as Box<dyn Fs>)
+            } else {
+                Jfs1::open(dev.clone()).map(|f| Box::new(f) as Box<dyn Fs>)
+            };
+            if let Ok(f) = f {
+                opened += 1;
+                walk(&*f);
+                let _ = deleted::find(&*f);
+            }
+            img = Arc::into_inner(dev).unwrap();
+            for (at, v) in undo.into_iter().rev() {
+                img.0[at] = v;
+            }
+        }
+    }
+    assert!(opened > 1000, "only {opened} images opened; the test is not reaching the readers");
+
+    let mut d = Mem(sample_vg().swap_remove(0).0);
+    for _ in 0..1500 {
+        let at = [7 * 512, 136 * 512, 137 * 512, 153 * 512][rnd(4)] + rnd(512);
+        let old = std::mem::replace(&mut d.0[at], rnd(256) as u8);
+        if let Ok(Some(r)) = lvm::read_pv(&d) {
+            let _ = lvm::read_vg(&[(&r, &d)]);
+        }
+        d.0[at] = old;
+    }
+}
+
+/// Writes the sample disks for tests/fuse.sh.
+#[test]
+#[ignore]
+fn write_sample_disks() {
+    let dir = PathBuf::from(std::env::var("AROMNT_OUT").expect("AROMNT_OUT"));
+    for (n, d) in sample_vg_with_deletions().into_iter().enumerate() {
+        std::fs::write(dir.join(format!("disk{n}.img")), d.0).unwrap();
+    }
+}

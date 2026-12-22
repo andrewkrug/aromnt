@@ -1,0 +1,101 @@
+# aromnt
+
+Mounts AIX disks read-only on Linux: AIX LVM, JFS2 and JFS (JFS1). It is one static
+binary that needs only the kernel's `fuse` module, so it can be copied to any RHEL box.
+
+> **Experimental.** aromnt has not yet been validated against a real AIX disk. Do not rely
+> on it as evidence until you have checked it yourself: see [docs/VALIDATION.md](docs/VALIDATION.md).
+> Reports from real disks, good or bad, are the most useful contribution you can make.
+
+## Use
+
+    blockdev --setro /dev/sdb /dev/sdc          # or use a write blocker, or images
+    ./aromnt info /dev/sdb /dev/sdc             # what is on these disks?
+    mkdir -p /mnt/aix
+    ./aromnt mount /mnt/aix /dev/sdb /dev/sdc   # runs until umount or Ctrl-C
+
+Give every disk of a volume group; missing ones are reported and reads that need them
+fail. Raw images work the same as devices, as does an image of a single LV.
+
+    /mnt/aix/hd4/...          each filesystem, by LV name
+    /mnt/aix/_raw/hd4.img     each LV as an image, for hashing or other tools
+
+Without mounting: `aromnt ls hd4:/etc DISK...`, `aromnt cat hd4:/etc/passwd DISK...`,
+`aromnt stat hd4:/etc/passwd DISK...` (decoded inode plus hex; also `hd4:#1234`).
+
+| Option | |
+|---|---|
+| `--mirror N` | read only mirror copy N, to compare copies |
+| `--scan` | ignore LVM and search for filesystems |
+| `--allow-other` | (mount) let other users see the files |
+
+## Deleted files
+
+    ./aromnt deleted hd4 DISK...                # list: inode, size, ctime, reuse, old names
+    ./aromnt cat 'hd4:#1234' DISK... > out      # recover one by inode number
+    ./aromnt mount --deleted /mnt/aix DISK...   # all under _deleted/hd4/<inode>_<name>
+
+This finds files whose inode survives with a link count of 0. Every inode is read, so it
+takes a while on a large filesystem. When reading the results:
+
+- `REUSED` means another file, live or deleted, also claims some of the blocks: that part
+  is probably someone else's data. "No reuse seen" is not proof that the content is
+  original, since the blocks may have been reused by a file whose own inode is now gone.
+- Names come from leftover directory entries. Inodes are reused, so a name may belong to an
+  earlier file with that number; all candidates are listed.
+- ctime is normally the deletion time.
+- Files open but unlinked at capture time also appear here.
+- Not found: files whose inode was reused, overwritten or released. There is no carving
+  of free space by content; run a carver on `_raw/<lv>.img` for that.
+
+## Forensic behaviour
+
+- Sources are opened `O_RDONLY`. The mount is `ro,nosuid,nodev,noexec`.
+- The journal is never replayed. If a filesystem was not cleanly unmounted, `info` says
+  so, and recent metadata changes may be missing.
+- Unreadable, missing or undecodable data gives an I/O error and a message on stderr,
+  never zeros. Holes and allocated-but-unwritten extents read as zeros, as on AIX.
+- The low 48 bits of `st_ino` are the AIX inode number.
+- Owners are numeric AIX IDs; `ls -l` will show this machine's names for them. Use `ls -n`.
+
+## Validate first
+
+IBM does not publish the JFS2 layout. It was reconstructed (docs/FORMATS.md) and has only
+been run on synthetic images plus a few captured AIX bytes. Before relying on it, check a
+disk whose contents you know: compare hashes, sizes and all timestamps with `istat` and
+`csum` output from AIX. If something is off, `aromnt stat` shows the raw inode.
+[docs/VALIDATION.md](docs/VALIDATION.md) has scripts that do this for you.
+
+## Limits
+
+- **Scalable VGs**: the on-disk map is undocumented. aromnt falls back to scanning, which
+  is only right for LVs contiguous on one disk; otherwise files may contain wrong data.
+  On a live AIX system, `dd` of each LV avoids the problem.
+- Big VGs and striped LVs are implemented from inference and are the least certain parts.
+- Not exposed: ACLs, extended attributes, device numbers, JFS2 snapshots.
+- Not decoded: JFS compression (I/O error), encrypted JFS2 (you get ciphertext).
+- JFS files over 4 GiB that are very sparse can show a size too small by a multiple of 4 GiB.
+
+## Build and test
+
+    ./build.sh          # static x86_64 and aarch64 binaries in dist/, using Docker
+    cargo test          # readers, LVM, corruption fuzzing; runs on macOS too
+    AROMNT_OUT=/tmp/s cargo test --test images -- --ignored   # write sample disks
+    tests/fuse.sh dist/aromnt-x86_64 /tmp/s                   # as root on Linux
+    scripts/package.sh  # tarballs, RPMs and SHA256SUMS in dist/, after build.sh
+
+## Reporting problems
+
+Open an issue with the output of `aromnt info` and, for a wrong file, `aromnt stat`.
+**These include real data from the disk** (names, IDs, raw inodes). Post only what you are
+allowed to share, and preferably reproduce the problem on a test filesystem.
+
+aromnt parses untrusted disks. If a crafted image can do worse than produce an error,
+please report it privately through GitHub's "Report a vulnerability".
+
+## License
+
+GPL-2.0-or-later; see [LICENSE](LICENSE). Notices for bundled components are in
+[THIRD-PARTY.txt](THIRD-PARTY.txt). The format knowledge comes partly from IBM's GPL EVMS
+and Linux JFS sources; no code was copied from them. AIX is a trademark of IBM, which is
+not affiliated with this project.

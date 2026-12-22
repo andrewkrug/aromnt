@@ -1,0 +1,11 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+First version. Experimental: not yet validated on a real AIX disk.
+
+- AIX LVM: original and big volume groups, mirrors, stripes, missing disks
+- JFS2 and JFS, read through FUSE or the `ls`, `cat` and `stat` commands
+- Raw images of logical volumes
+- Deleted file listing and recovery
+- Filesystem scan for disks whose LVM metadata cannot be read
