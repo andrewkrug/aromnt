@@ -8,7 +8,7 @@ Name:     aromnt
 Version:  %{ver}
 Release:  1
 Summary:  Read-only access to AIX disks for forensic analysis
-License:  GPL-2.0-or-later
+License:  Apache-2.0
 
 %description
 Mounts AIX LVM volumes with JFS2 or JFS filesystems read-only on Linux, and

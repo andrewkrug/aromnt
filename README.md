@@ -95,7 +95,7 @@ please report it privately through GitHub's "Report a vulnerability".
 
 ## License
 
-GPL-2.0-or-later; see [LICENSE](LICENSE). Notices for bundled components are in
+Apache License 2.0; see [LICENSE](LICENSE). Notices for bundled components are in
 [THIRD-PARTY.txt](THIRD-PARTY.txt). The format knowledge comes partly from IBM's GPL EVMS
 and Linux JFS sources; no code was copied from them. AIX is a trademark of IBM, which is
 not affiliated with this project.
