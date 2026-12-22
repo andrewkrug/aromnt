@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+{% macro q(s) %}"{{ s | replace('\\', '\\\\') | replace('"', '\\"') | replace('%', '%%') | replace('$', '$$') }}"{% endmacro %}
+{% set disks %}{% for d in aromnt_disks %} {{ q(d) }}{% endfor %}{% endset %}
+[Unit]
+Description=AIX disks, read-only
+
+[Service]
+# Mark block devices read-only in the kernel first. Images are only opened read-only.
+ExecStartPre=/bin/sh -c 'for d; do [ ! -b "$$d" ] || blockdev --setro "$$d" || exit 1; done' sh{{ disks }}
+ExecStart=/usr/bin/aromnt mount{{ ' --deleted' if aromnt_deleted | bool else '' }}{{ ' --allow-other' if aromnt_allow_other | bool else '' }} {{ q(aromnt_mountpoint) }}{{ disks }}
+KillSignal=SIGINT

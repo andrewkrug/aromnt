@@ -9,3 +9,4 @@ First version. Experimental: not yet validated on a real AIX disk.
 - Raw images of logical volumes
 - Deleted file listing and recovery
 - Filesystem scan for disks whose LVM metadata cannot be read
+- Ansible playbook for installing and mounting on RHEL 8 and later

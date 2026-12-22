@@ -1,0 +1,117 @@
+---
+# Install aromnt on RHEL-family hosts and, if aromnt_disks is set, mount those disks.
+#   ansible-playbook -i inventory.ini playbook.yml
+- name: Set up aromnt
+  hosts: aromnt
+  become: true
+  vars:
+    # Where the RPMs are on this machine. If missing, they are built here with Docker.
+    aromnt_dist: "{{ playbook_dir }}/../dist"
+    aromnt_version: "{{ lookup('ansible.builtin.file', playbook_dir + '/../Cargo.toml') | regex_search('(?m)^version = \"(.+)\"', '\\1') | first }}"
+    aromnt_rpm: "aromnt-{{ aromnt_version }}-1.{{ ansible_facts['architecture'] }}.rpm"
+    # Every disk of the volume group, or image files. Empty: install only.
+    aromnt_disks: []
+    aromnt_mountpoint: /mnt/aix
+    aromnt_deleted: false
+    aromnt_allow_other: false
+    aromnt_mount_timeout: 120
+  tasks:
+    - name: Check that the host and settings are supported
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['os_family'] == 'RedHat'
+          - ansible_facts['distribution_major_version'] | int >= 8
+          - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+          - aromnt_disks is not string
+          - aromnt_disks | reject('match', '/') | list | length == 0
+        fail_msg: Needs RHEL 8 or later on x86_64 or aarch64, and aromnt_disks as a list of absolute paths.
+
+    - name: Build the RPMs on this machine if they are missing
+      ansible.builtin.shell:
+        cmd: ./build.sh && scripts/package.sh
+        chdir: "{{ playbook_dir }}/.."
+        creates: "{{ aromnt_dist }}/{{ aromnt_rpm }}"
+      delegate_to: localhost
+      become: false
+      run_once: true # noqa: run-once[task]
+
+    - name: Create the package directory
+      ansible.builtin.file:
+        path: /var/cache/aromnt
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Copy the RPM
+      ansible.builtin.copy:
+        src: "{{ aromnt_dist }}/{{ aromnt_rpm }}"
+        dest: "/var/cache/aromnt/{{ aromnt_rpm }}"
+        owner: root
+        group: root
+        mode: "0644"
+      register: aromnt_copy
+
+    # dnf would otherwise keep an older build that has the same version number.
+    - name: Remove the previous build
+      ansible.builtin.dnf:
+        name: aromnt
+        state: absent
+        autoremove: false
+      when: aromnt_copy is changed # noqa: no-handler
+
+    # The RPM is not signed; it comes from this machine over the Ansible connection.
+    - name: Install aromnt
+      ansible.builtin.dnf:
+        name: "/var/cache/aromnt/{{ aromnt_rpm }}"
+        state: present
+        disable_gpg_check: true
+
+    - name: Load fuse at boot
+      ansible.builtin.copy:
+        content: "fuse\n"
+        dest: /etc/modules-load.d/aromnt.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Load fuse now
+      ansible.builtin.shell:
+        cmd: grep -qw fuse /proc/filesystems || { modprobe fuse && echo loaded; }
+      register: aromnt_fuse
+      changed_when: "'loaded' in aromnt_fuse.stdout"
+
+    - name: Check that aromnt runs
+      ansible.builtin.command: aromnt --version
+      changed_when: false
+
+    - name: Mount the disks
+      when: aromnt_disks | length > 0
+      block:
+        - name: Create the mount point
+          ansible.builtin.command:
+            cmd: mkdir -p {{ aromnt_mountpoint | quote }}
+            creates: "{{ aromnt_mountpoint }}"
+
+        - name: Write the service
+          ansible.builtin.template:
+            src: aromnt.service.j2
+            dest: /etc/systemd/system/aromnt.service
+            owner: root
+            group: root
+            mode: "0644"
+          register: aromnt_unit
+
+        # Not enabled at boot: disk names can change, and evidence should be mounted on purpose.
+        - name: Start the mount
+          ansible.builtin.systemd:
+            name: aromnt
+            state: "{{ 'restarted' if aromnt_unit is changed or aromnt_copy is changed else 'started' }}"
+            daemon_reload: true
+
+        - name: Wait for the mount
+          ansible.builtin.wait_for:
+            path: /proc/mounts
+            search_regex: " {{ aromnt_mountpoint | regex_escape }} fuse"
+            timeout: "{{ aromnt_mount_timeout }}"
+            msg: "Not mounted. See: journalctl -u aromnt"

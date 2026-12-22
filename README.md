@@ -29,6 +29,24 @@ Without mounting: `aromnt ls hd4:/etc DISK...`, `aromnt cat hd4:/etc/passwd DISK
 | `--scan` | ignore LVM and search for filesystems |
 | `--allow-other` | (mount) let other users see the files |
 
+## Install with Ansible
+
+    cd ansible
+    cp inventory.example.ini inventory.ini      # list your RHEL 8+ hosts
+    ansible-playbook -K -i inventory.ini playbook.yml
+
+This installs the RPM and loads `fuse`. The RPM is taken from `dist/`, or built there with
+Docker on the machine running Ansible if it is missing. After changing the source, rerun
+`./build.sh && scripts/package.sh` first. To also mount disks at `/mnt/aix`, as root:
+
+    ansible-playbook -K -i inventory.ini -l forensics1.example.com playbook.yml \
+      -e '{"aromnt_disks": ["/dev/disk/by-id/DISK1", "/dev/disk/by-id/DISK2"]}'
+
+Block devices are set read-only first (`blockdev --setro`); that is not a substitute for a
+write blocker. The mount is the `aromnt` service: `systemctl stop aromnt` unmounts it, and
+it does not start at boot. Other settings are at the top of the playbook. RHEL 8 hosts
+need ansible-core 2.16 or older, because newer versions do not support its Python.
+
 ## Deleted files
 
     ./aromnt deleted hd4 DISK...                # list: inode, size, ctime, reuse, old names
