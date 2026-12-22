@@ -7,12 +7,23 @@ binary that needs only the kernel's `fuse` module, so it can be copied to any RH
 > on it as evidence until you have checked it yourself: see [docs/VALIDATION.md](docs/VALIDATION.md).
 > Reports from real disks, good or bad, are the most useful contribution you can make.
 
+## Install
+
+    curl -fsSL https://raw.githubusercontent.com/andrewkrug/aromnt/main/install.sh | bash
+
+This installs the latest release: the RPM on Red Hat systems, otherwise a binary in
+`/usr/local/bin`. It uses `sudo` if you are not root, and checks the download against the
+release's SHA256SUMS. Set `AROMNT_VERSION=0.1.0` on `bash` to choose a version. For a machine
+without internet access, copy a file from the
+[releases page](https://github.com/andrewkrug/aromnt/releases); to check where it was
+built, run `gh attestation verify FILE --repo andrewkrug/aromnt`. The RPMs are not signed.
+
 ## Use
 
     blockdev --setro /dev/sdb /dev/sdc          # or use a write blocker, or images
-    ./aromnt info /dev/sdb /dev/sdc             # what is on these disks?
+    aromnt info /dev/sdb /dev/sdc               # what is on these disks?
     mkdir -p /mnt/aix
-    ./aromnt mount /mnt/aix /dev/sdb /dev/sdc   # runs until umount or Ctrl-C
+    aromnt mount /mnt/aix /dev/sdb /dev/sdc     # runs until umount or Ctrl-C
 
 Give every disk of a volume group; missing ones are reported and reads that need them
 fail. Raw images work the same as devices, as does an image of a single LV.
@@ -49,9 +60,9 @@ need ansible-core 2.16 or older, because newer versions do not support its Pytho
 
 ## Deleted files
 
-    ./aromnt deleted hd4 DISK...                # list: inode, size, ctime, reuse, old names
-    ./aromnt cat 'hd4:#1234' DISK... > out      # recover one by inode number
-    ./aromnt mount --deleted /mnt/aix DISK...   # all under _deleted/hd4/<inode>_<name>
+    aromnt deleted hd4 DISK...                  # list: inode, size, ctime, reuse, old names
+    aromnt cat 'hd4:#1234' DISK... > out        # recover one by inode number
+    aromnt mount --deleted /mnt/aix DISK...     # all under _deleted/hd4/<inode>_<name>
 
 This finds files whose inode survives with a link count of 0. Every inode is read, so it
 takes a while on a large filesystem. When reading the results:
@@ -101,6 +112,9 @@ disk whose contents you know: compare hashes, sizes and all timestamps with `ist
     AROMNT_OUT=/tmp/s cargo test --test images -- --ignored   # write sample disks
     tests/fuse.sh dist/aromnt-x86_64 /tmp/s                   # as root on Linux
     scripts/package.sh  # tarballs, RPMs and SHA256SUMS in dist/, after build.sh
+
+To release, update the version in `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md`, then push a
+matching tag such as `v0.1.0`. GitHub builds, attests and publishes it.
 
 ## Reporting problems
 

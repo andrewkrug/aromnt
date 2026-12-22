@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-22)
 
 First version. Experimental: not yet validated on a real AIX disk.
 
@@ -10,3 +10,4 @@ First version. Experimental: not yet validated on a real AIX disk.
 - Deleted file listing and recovery
 - Filesystem scan for disks whose LVM metadata cannot be read
 - Ansible playbook for installing and mounting on RHEL 8 and later
+- One-line installer
