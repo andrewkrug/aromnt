@@ -126,29 +126,36 @@ limit.
 
     sudo aromnt --easy --output /evidence/case1 --image /evidence/case1     # with disk names as well, if you like
 
-This also copies each AIX disk to `/evidence/case1/NAME.img`: all of it, byte for byte, as `dd`
-would. The SHA-256 of the disk is taken before and again after, and the image is read back to
-check it. All three are in `NAME.img.info.txt` and the report, with the block device, WWN, LUN and
-serial number of the disk. That reads the disk three times.
+This also copies each AIX disk to `/evidence/case1/NAME.img.xz`: all of it, byte for byte, as `dd`
+would, but compressed as it is written. The SHA-256 of the disk is taken before and again after, and
+the image is unpacked again to check it. All three are in the report and in
+`MANIFEST.sha256`, with the block device, WWN, LUN and serial number of the disk. That reads the disk
+three times.
 
-The directory needs free space for the full size of the disks; blocks of zeros then take none.
-Nothing is overwritten. If the hashes differ, or areas cannot be read, the report says so and
+    /evidence/case1/NAME.img.xz         one for each disk
+    /evidence/case1/MANIFEST.sha256     check with: sha256sum -c MANIFEST.sha256
+
+There is no need to unpack an image to use it: aromnt mounts `.img.xz` files directly. For other
+tools, `xz -dc NAME.img.xz > NAME.img` gives the plain image, and its SHA-256 is that of the disk.
+
+How far a disk compresses is not known beforehand, so if the full size of the disks might not fit, you
+get a warning. If space does run out, that image fails and is left as `.partial`. A disk seen by several
+paths is copied once, if the paths have the same WWN. Nothing is overwritten. If the hashes differ, or areas cannot be read, the report says so and
 the exit status is not 0. Unreadable areas are zeros in the image and are listed in
-`NAME.img.errors.txt`. An image called `.partial` was not finished: delete it and run again. For a disk that is failing,
+`MANIFEST.sha256`. An image called `.partial` was not finished: delete it and run again. For a disk that is failing,
 image it first with a tool such as `ddrescue`, then run aromnt on the image.
 
 ### The archive
 
-The last step makes `aromnt-report-TIME.tar.xz`, next to the report or in the `--image` directory,
-with the report, the findings, the images and a `MANIFEST.sha256`. `tar -xJf` opens it.
-It uses the strongest xz setting, which is slow: hours for large disks. The images stay in place as
-well, so allow for both.
+The last step makes `aromnt-report-TIME.tar.xz` in the output directory, with the report, the findings
+and a `MANIFEST.sha256`. `tar -xJf` opens it. Images are not in it: they are compressed already and
+can be very large. Hand over the image directory with it.
 
 `AGENTS.md` in it is a guide for an analyst or an AI agent on another machine: what is there, rules
 for handling it, what to examine on an AIX system, and tables of this case's disks and volumes.
 
-**The archive is not encrypted** and can hold everything that was on the disks. Encrypt it before
-it leaves the machine, for example with `gpg -c`.
+**Neither the archive nor the images are encrypted**, and they can hold everything that was on the
+disks. Encrypt them before they leave the machine, for example with `gpg -c`.
 
 ## SAN LUNs
 
@@ -217,7 +224,7 @@ Linux cannot mount AIX filesystems itself, so `mount -o loop` fails on all of th
 them, always read-only.
 
     # Images of whole disks: give all disks of a volume group
-    aromnt --easy /evidence/case1/disk1.img /evidence/case1/disk2.img --output /evidence/case1
+    aromnt --easy /evidence/case1/disk1.img.xz /evidence/case1/disk2.img.xz --output /evidence/case1
 
     # One volume, saved or straight from _raw
     mkdir -p /mnt/var

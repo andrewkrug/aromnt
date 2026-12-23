@@ -311,7 +311,33 @@ fn images_are_exact_and_record_unreadable_areas() {
     let out = t.0.join("good");
     let c = aromnt::image::copy(&Mem(data.clone()), &out, "test").unwrap();
     assert!(c.bad.is_empty());
-    assert!(std::fs::read(&out).unwrap() == data);
+    let read = |p: &std::path::Path| {
+        let d = aromnt::xz::open(p).unwrap();
+        d.read_vec(0, d.size() as usize).unwrap()
+    };
+    assert!(read(&out) == data);
+    let d = aromnt::xz::open(&out).unwrap();
+    for (at, n) in [(0, 1), ((4 << 20) - 3, 9), ((8 << 20) - 1, (4 << 20) + 2), (data.len() - 5, 5)] {
+        assert!(d.read_vec(at as u64, n).unwrap() == data[at..at + n]);
+    }
+    assert!(d.read_vec(data.len() as u64 - 5, 6).is_err());
+    // An ordinary reader takes it as one file.
+    let mut plain = vec![];
+    let file = std::fs::File::open(&out).unwrap();
+    std::io::Read::read_to_end(&mut lzma_rust2::XzReader::new(file, true), &mut plain).unwrap();
+    assert!(plain == data);
+    // Damage and a missing end are noticed.
+    let mut b = std::fs::read(&out).unwrap();
+    assert_eq!(c.packed, b.len() as u64);
+    let hurt = t.0.join("hurt");
+    std::fs::write(&hurt, &b[..b.len() - 9]).unwrap();
+    assert!(aromnt::xz::open(&hurt).is_err());
+    b[500] ^= 1;
+    std::fs::write(&hurt, &b).unwrap();
+    let h = aromnt::xz::open(&hurt).unwrap();
+    assert!(
+        h.read_vec(0, 100).is_err() && h.read_vec(8 << 20, 100).unwrap() == data[8 << 20..(8 << 20) + 100]
+    );
     // Never overwrites.
     assert!(aromnt::image::copy(&Mem(data.clone()), &out, "test").is_err());
 
@@ -321,7 +347,7 @@ fn images_are_exact_and_record_unreadable_areas() {
     let c = aromnt::image::copy(&Failing(data.clone(), edge - 100..edge + 5000), &out, "test").unwrap();
     assert_eq!(c.bad, [(edge - 4096, 4096 * 3)]);
     data[edge as usize - 4096..edge as usize + 8192].fill(0);
-    assert!(std::fs::read(&out).unwrap() == data);
+    assert!(read(&out) == data);
 }
 
 #[test]

@@ -14,6 +14,7 @@ const PSN_LVM_REC: u64 = 7;
 const PSN_LVM_BACKUP: u64 = 70;
 const MAX_VGDA_SECTORS: u32 = 65536;
 
+#[derive(Default)]
 pub struct PvRecord {
     pub pvid: [u8; 16],
     pub vgid: [u8; 16],

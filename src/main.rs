@@ -28,8 +28,8 @@ struct Cli {
     /// adds a directory aromnt-report-TIME and the archive of it
     #[arg(short, long, value_name = "DIR", requires = "easy")]
     output: Option<PathBuf>,
-    /// With --easy: also copy each whole AIX disk to DIR as a raw image, like dd, with its
-    /// SHA-256 before and after, and put the archive there
+    /// With --easy: also copy each whole AIX disk to DIR, like dd but compressed (.img.xz), with its
+    /// SHA-256 before and after in MANIFEST.sha256
     #[arg(long, value_name = "DIR", requires = "easy")]
     image: Option<PathBuf>,
     /// With --easy: do not search files for personal data, secrets and malware

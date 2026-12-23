@@ -1,8 +1,9 @@
 //! Turn a set of disks or images into named volumes with filesystems.
 
 use crate::deleted::{self, Deleted};
-use crate::dev::{Dev, FileDev, ReadAt, Slice};
+use crate::dev::{Dev, ReadAt, Slice};
 use crate::fs::Fs;
+use crate::xz;
 use crate::{jfs1, jfs2, lvm};
 use anyhow::{ensure, Result};
 use std::path::{Path, PathBuf};
@@ -73,10 +74,14 @@ pub struct Source {
 }
 
 impl Source {
+    pub fn new(path: PathBuf, dev: Dev, content: Content) -> Self {
+        Self { path, dev, offset: 0, content, notes: vec![] }
+    }
+
     /// Looks at the start of the device, and if nothing from AIX is there, searches it.
     pub fn open(path: &Path, opt: &Options) -> Result<Self> {
-        let dev: Dev = Arc::new(FileDev::open(path)?);
-        let mut s = Self { path: path.into(), dev, offset: 0, content: Content::Other, notes: vec![] };
+        let dev = xz::open(path)?;
+        let mut s = Self::new(path.into(), dev, Content::Other);
         if !opt.scan {
             s.content = identify(&s.dev)?;
         }

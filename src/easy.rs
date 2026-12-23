@@ -2,7 +2,8 @@
 
 use crate::{print_deleted, print_info};
 use anyhow::{bail, ensure, Context, Result};
-use aromnt::dev::{FileDev, ReadAt};
+#[cfg(test)]
+use aromnt::dev::FileDev;
 use aromnt::diskid::DiskId;
 use aromnt::fusefs;
 use aromnt::hunt;
@@ -13,6 +14,7 @@ use aromnt::pii::{self, Target};
 use aromnt::pii_report::{self, About, Ids};
 use aromnt::raw;
 use aromnt::volumes::{Content, Options, Set, Source};
+use aromnt::xz;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
@@ -89,6 +91,30 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
                     writeln!(out, "    {l}")?;
                 }
                 if let Some((group, source)) = found {
+                    match twin(groups.get(&group), &ids, &source, &id) {
+                        Some((first, true)) => {
+                            writeln!(
+                                out,
+                                "    another path to {}, by WWN: used once, imaged once",
+                                first.display()
+                            )?;
+                            // Keep a record of every path.
+                            let known = ids.get_mut(&first).context("disk without an identity")?;
+                            for l in id.lun {
+                                if !known.lun.contains(&l) {
+                                    known.lun.push(l);
+                                }
+                            }
+                            continue;
+                        }
+                        Some((first, false)) => writeln!(
+                            out,
+                            "    WARNING: same PVID as {}, but not known to be the same disk. It may be a copy or \
+                             snapshot, or another path. Only the first is mounted; --image copies both",
+                            first.display()
+                        )?,
+                        None => {}
+                    }
                     ids.insert(d, id);
                     groups.entry(group).or_default().push(source);
                 }
@@ -100,10 +126,10 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
         bail!("no usable AIX disks found; see {}", dir.join("report.txt").display());
     }
     let plan = match &want.images {
-        Some(d) => plan_images(groups.values().flatten(), d)?,
+        Some(d) => plan_images(groups.values().flatten(), d, &mut out)?,
         None => vec![],
     };
-    let archive = dir_archive(&dir, want.images.as_deref())?;
+    let archive = suffixed(&dir, ".tar.xz");
     if want.package {
         ensure!(fs::symlink_metadata(&archive).is_err(), "{} already exists", archive.display());
     }
@@ -231,6 +257,13 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
                     o,
                     "    It is not encrypted. It starts with AGENTS.md, a guide for whoever analyses it."
                 )?;
+                if !images.is_empty() {
+                    writeln!(o, "Hand over with it:")?;
+                    for i in &images {
+                        writeln!(o, "    {}", i.path.display())?;
+                    }
+                    writeln!(o, "    {}", manifest(&images[0].path).display())?;
+                }
             }
             Err(e) => {
                 writeln!(out, "FAILED: archive: {e:#}")?;
@@ -242,16 +275,7 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     Ok(())
 }
 
-fn dir_archive(dir: &Path, images: Option<&Path>) -> Result<PathBuf> {
-    let name =
-        format!("{}.tar.xz", dir.file_name().context("report directory has no name")?.to_string_lossy());
-    Ok(match images {
-        Some(d) => d.canonicalize()?.join(name),
-        None => dir.with_file_name(name),
-    })
-}
-
-/// Everything in the report directory, the images, and a guide to it all.
+/// Everything in the report directory, the manifest of the images, and a guide to it all.
 fn pack(
     dir: &Path,
     to: &Path,
@@ -277,12 +301,9 @@ fn pack(
             }
         }
     }
-    for i in images {
-        for p in &i.files {
-            let name = p.file_name().context("image has no name")?.to_string_lossy();
-            let sha256 = (*p == i.path).then(|| i.sha256.clone());
-            items.push(Item { from: p.clone(), to: format!("images/{name}"), sha256 });
-        }
+    // Not the images: they are compressed already, and a second copy would need as much space again.
+    if let Some(i) = images.first() {
+        items.push(Item { from: manifest(&i.path), to: "images/MANIFEST.sha256".into(), sha256: None });
     }
     let top = dir.file_name().context("report directory has no name")?.to_string_lossy().into_owned();
     package::create(to, &top, &items)
@@ -328,19 +349,20 @@ fn agents_md(ids: &Ids, targets: &[Target], images: &[Image], now: &str) -> Stri
     }
     s += "\n### Images\n\n";
     if images.is_empty() {
-        s += "None in this package. Work from the report, and ask for images if you need file contents.\n";
+        s += "None were taken. Work from the report, and ask for images if you need file contents.\n";
     } else {
-        s += "| Image | Disk | WWN | LUN | SHA-256 | Complete |\n|---|---|---|---|---|---|\n";
+        s += "| Image | Disk | WWN | LUN | SHA-256 of the disk | SHA-256 of the .xz file | Complete |\n|---|---|---|---|---|---|---|\n";
         for i in images {
             let d = &ids[&i.disk];
             s += &format!(
-                "| images/{} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} | {} | {} |\n",
                 c(&i.path.file_name().unwrap_or_default().to_string_lossy()),
                 c(&i.disk.display().to_string()),
                 c(&d.wwns()),
                 c(&d.luns()),
                 i.sha256,
-                if i.clean { "yes" } else { "NO, see its info.txt" }
+                i.packed_sha256,
+                if i.clean { "yes" } else { "NO, see images/MANIFEST.sha256" }
             );
         }
     }
@@ -348,32 +370,47 @@ fn agents_md(ids: &Ids, targets: &[Target], images: &[Image], now: &str) -> Stri
 }
 
 /// Choose a file for each disk, and check now what would otherwise fail hours later.
-fn plan_images<'a>(disks: impl Iterator<Item = &'a Source>, dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+fn plan_images<'a>(
+    disks: impl Iterator<Item = &'a Source>,
+    dir: &Path,
+    out: &mut Report,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let dir = dir.canonicalize()?;
-    let (mut plan, mut need) = (vec![], 0);
+    let (mut plan, mut need, mut sizes) = (vec![], 0, String::new());
     for s in disks {
         let name = s.path.file_name().context("disk has no name")?.to_string_lossy().into_owned();
-        let to = dir.join(if name.ends_with(".img") { name } else { name + ".img" });
-        for p in ["", ".partial", ".sha256", ".info.txt", ".errors.txt"].map(|x| suffixed(&to, x)) {
+        let stem = name.trim_end_matches(".xz").trim_end_matches(".img");
+        let to = dir.join(format!("{stem}.img.xz"));
+        for p in ["", ".partial"].map(|x| suffixed(&to, x)) {
             ensure!(fs::symlink_metadata(&p).is_err(), "{} already exists; not overwriting", p.display());
         }
         ensure!(plan.iter().all(|(_, t)| *t != to), "two disks would both be saved as {}", to.display());
-        need += s.offset + s.dev.size();
+        let size = s.offset + s.dev.size();
+        need += size;
+        sizes += &format!("\n    {}: {}", s.path.display(), gib(size));
         plan.push((s.path.clone(), to));
     }
     let free = fusefs::free_space(&dir)?;
-    ensure!(
-        free >= need,
-        "{} has {} MiB free, but the images can take {} MiB",
+    writeln!(
+        out,
+        "\nTO IMAGE: {} before compression; {} has {} free{sizes}",
+        gib(need),
         dir.display(),
-        free >> 20,
-        need.div_ceil(1 << 20)
-    );
-    if free < need * 2 {
-        eprintln!("note: if the data does not compress well, there may be no room for the archive as well");
+        gib(free)
+    )?;
+    if free < need {
+        writeln!(
+            out,
+            "    WARNING: how far the data compresses is not known until it is done, so space may run out.\n    \
+             To image fewer disks, name them after --easy"
+        )?;
     }
     Ok(plan)
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 fn suffixed(p: &Path, s: &str) -> PathBuf {
@@ -385,9 +422,8 @@ fn suffixed(p: &Path, s: &str) -> PathBuf {
 struct Image {
     disk: PathBuf,
     path: PathBuf,
-    /// The image and the files that belong to it.
-    files: Vec<PathBuf>,
     sha256: String,
+    packed_sha256: String,
     /// Everything was read, and the disk had the same hash before, during and after.
     clean: bool,
 }
@@ -397,55 +433,52 @@ fn image_one(disk: &Path, to: &Path, id: &DiskId, out: &mut Report) -> Result<Im
     let partial = suffixed(to, ".partial");
     let before = image::hash(disk, "hashing before imaging:")?;
     // The whole device, even if the AIX disk starts part of the way in.
-    let dev = FileDev::open(disk)?;
-    let c = image::copy(&dev, &partial, &disk.display().to_string())?;
+    let dev = xz::open(disk)?;
+    let c = image::copy(&*dev, &partial, &disk.display().to_string())?;
     let after = image::hash(disk, "hashing after imaging:")?;
     fs::rename(&partial, to)?;
     let same = before.sha256 == c.sha256 && after.sha256 == c.sha256;
     let name = to.file_name().context("image has no name")?.to_string_lossy();
 
-    let mut info = format!("{} -> {}\n", disk.display(), to.display());
+    let mut info = format!("{name}: all of {}\n", disk.display());
     for l in id.lines() {
         info += &format!("    {l}\n");
     }
-    info += &format!("    size: {} bytes\n    imaged: {begun} to {} UTC\n", dev.size(), utc_now());
+    info += &format!("    size: {} bytes, compressed to {}\n", dev.size(), c.packed);
+    info += &format!("    imaged: {begun} to {} UTC\n", utc_now());
     info += &format!("    SHA-256 of disk before: {}\n", before.sha256);
-    info += &format!("    SHA-256 of image:       {} (read back and checked)\n", c.sha256);
+    info += &format!("    SHA-256 of image:       {} (uncompressed; unpacked again and checked)\n", c.sha256);
     info += &format!("    SHA-256 of disk after:  {}\n", after.sha256);
     info += if same {
         "    MATCH: all three are the same\n"
     } else {
         "    WARNING: HASHES DIFFER. The disk changed or did not read the same way each time.\n"
     };
-    let mut files = vec![to.to_path_buf()];
-    let mut side = |ext: &str, text: &str| -> Result<PathBuf> {
-        let p = suffixed(to, ext);
-        fs::write(&p, text)?;
-        files.push(p.clone());
-        Ok(p)
-    };
     if !c.bad.is_empty() {
-        let lines: String = c.bad.iter().map(|(o, l)| format!("{o} {l}\n")).collect();
-        let list = side(
-            ".errors.txt",
-            &format!("# unreadable areas, zeros in the image: byte offset, length\n{lines}"),
-        )?;
         info += &format!(
-            "    WARNING: {} bytes could not be read and are zeros in the image: {}\n",
-            c.bad.iter().map(|b| b.1).sum::<u64>(),
-            list.display()
+            "    WARNING: {} bytes could not be read and are zeros in the image. Byte offset and length:\n",
+            c.bad.iter().map(|b| b.1).sum::<u64>()
         );
+        info.extend(c.bad.iter().map(|(o, l)| format!("        {o} {l}\n")));
     }
-    side(".sha256", &format!("{}  {name}\n", c.sha256))?;
-    side(".info.txt", &info)?;
     out.write_all(info.as_bytes())?;
+    // sha256sum -c checks the files and passes over the comments.
+    let comments: String = info.lines().map(|l| format!("# {l}\n")).collect();
+    let mut f = OpenOptions::new().append(true).create(true).mode(0o600).open(manifest(to))?;
+    writeln!(f, "{comments}{}  {name}", c.packed_sha256)?;
+    f.sync_all()?;
     Ok(Image {
         disk: disk.into(),
         path: to.into(),
-        files,
         sha256: c.sha256,
+        packed_sha256: c.packed_sha256,
         clean: same && c.bad.is_empty() && before.bad.is_empty() && after.bad.is_empty(),
     })
+}
+
+/// One for all images in the directory; later runs add to it.
+fn manifest(image: &Path) -> PathBuf {
+    image.with_file_name("MANIFEST.sha256")
 }
 
 /// Report on and mount one volume group or bare filesystem.
@@ -494,6 +527,20 @@ fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Kep
     let set = mount_in_background(set, &at, &source, &sub.join("mount.log"))?;
     writeln!(out, "mounted on {}", at.display())?;
     Ok(keep(set, Some(at)))
+}
+
+/// A disk already in the group with the same PVID, and whether it is certainly the same
+/// disk by another path. A SAN copy has the same PVID too, and must not be passed over.
+fn twin(group: Option<&Vec<Source>>, ids: &Ids, s: &Source, id: &DiskId) -> Option<(PathBuf, bool)> {
+    let Content::Pv(new) = &s.content else { return None };
+    let same = |o: &&Source| matches!(&o.content, Content::Pv(r) if r.pvid == new.pvid);
+    let one_disk = |o: &&Source| {
+        o.dev.size() == s.dev.size()
+            && ids.get(&o.path).is_some_and(|k| k.wwn.iter().any(|w| id.wwn.contains(w)))
+    };
+    let all: Vec<&Source> = group?.iter().filter(same).collect();
+    let first = all.first()?;
+    Some(all.iter().find(|o| one_disk(o)).map_or((first.path.clone(), false), |o| (o.path.clone(), true)))
 }
 
 /// Whole disks known to the kernel. Device-mapper devices come first, so that a
@@ -689,4 +736,27 @@ fn utc_now() -> String {
         t.tm_min,
         t.tm_sec
     )
+}
+
+#[test]
+fn paths_and_copies() {
+    // The least that is taken for an AIX disk is made by the image tests; here only identity matters.
+    let pv = |path: &str, pvid: u8, size: u64| -> Source {
+        let inner: aromnt::dev::Dev =
+            std::sync::Arc::new(FileDev::open(Path::new("/proc/self/exe")).unwrap());
+        let dev = std::sync::Arc::new(aromnt::dev::Slice { inner, start: 0, len: size });
+        let mut rec = aromnt::lvm::PvRecord::default();
+        rec.pvid = [pvid; 16];
+        Source::new(path.into(), dev, Content::Pv(rec))
+    };
+    let id = |w: &[&str]| DiskId { wwn: w.iter().map(|w| w.to_string()).collect(), ..Default::default() };
+    let group = vec![pv("/dev/sda", 1, 100), pv("/dev/sdb", 2, 100)];
+    let ids: Ids = [("/dev/sda".into(), id(&["naa.1"])), ("/dev/sdb".into(), id(&[]))].into_iter().collect();
+    let t = |s: Source, i: DiskId| twin(Some(&group), &ids, &s, &i);
+    assert_eq!(t(pv("/dev/sdc", 1, 100), id(&["naa.1"])), Some(("/dev/sda".into(), true)));
+    // Copies: another WWN, or none to go by, or another size.
+    assert_eq!(t(pv("/dev/sdc", 1, 100), id(&["naa.9"])), Some(("/dev/sda".into(), false)));
+    assert_eq!(t(pv("/dev/sdc", 2, 100), id(&[])), Some(("/dev/sdb".into(), false)));
+    assert_eq!(t(pv("/dev/sdc", 1, 99), id(&["naa.1"])), Some(("/dev/sda".into(), false)));
+    assert_eq!(t(pv("/dev/sdc", 3, 100), id(&["naa.1"])), None);
 }

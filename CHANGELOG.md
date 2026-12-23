@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0 (2026-12-23)
+
+- **Changed:** `--image` compresses while it copies, to `NAME.img.xz`. aromnt mounts these as they are,
+  and `xz -dc` gives the plain image. Beside the images is only
+  `MANIFEST.sha256`, with their checksums, the disks' and where each came from. They are no longer
+  copied into the archive, which is always in the output directory
+- Fixed: `--image` counted and copied a disk once for each path to it where multipath was not set up.
+  Paths with the same WWN, PVID and size are now one disk. Possible copies are kept and pointed out
+- `--image` lists the size of each disk. If they might not fit it warns, and no longer refuses
+
 ## 0.7.0 (2026-12-23)
 
 - **Changed:** `--easy` puts all results in `/mnt/forensic_data`, or `--output DIR`. This replaces

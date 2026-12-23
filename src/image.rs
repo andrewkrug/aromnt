@@ -1,12 +1,15 @@
-//! Raw, whole-disk images, as `dd` would make them, hashed and checked.
+//! Whole-disk images, as `dd` would make them but compressed, hashed and checked.
 
-use crate::dev::{FileDev, ReadAt};
+use crate::dev::ReadAt;
+use crate::xz;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const CHUNK: usize = 8 << 20;
@@ -14,13 +17,17 @@ const CHUNK: usize = 8 << 20;
 const SMALL: usize = 4096;
 
 pub struct Copied {
+    /// Of the uncompressed content.
     pub sha256: String,
     /// (offset, length) of areas that could not be read. They are zeros in the image.
     pub bad: Vec<(u64, u64)>,
+    /// Of the compressed file, if one was made.
+    pub packed_sha256: String,
+    pub packed: u64,
 }
 
-/// Copy all of `dev` to a new file, then read the file back to check it.
-/// Blocks of zeros become holes. On failure the incomplete file is left in place.
+/// Copy all of `dev` to a new compressed file, then unpack that again to check it.
+/// On failure the incomplete file is left in place.
 pub fn copy(dev: &dyn ReadAt, to: &Path, shown: &str) -> Result<Copied> {
     let mut f = OpenOptions::new()
         .read(true)
@@ -30,99 +37,102 @@ pub fn copy(dev: &dyn ReadAt, to: &Path, shown: &str) -> Result<Copied> {
         .open(to)
         .with_context(|| format!("creating {}", to.display()))?;
     let size = dev.size();
-    f.set_len(size).with_context(|| format!("sizing {}", to.display()))?;
-    let mut bad = vec![];
-    let mut hash = Sha256::new();
-    let mut progress = Progress::new(format!("imaging {shown}"), size);
-    let (mut pos, mut cur) = (0, read(dev, 0, &mut bad));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(64);
+    let batch = (threads * 2 * xz::BLOCK).max(CHUNK);
+    let zeros = xz::pack(&vec![0; xz::BLOCK])?;
+    let (mut bad, mut hash) = (vec![], Sha256::new());
+    let (mut packed_hash, mut packed) = (Sha256::new(), 0u64);
+    let mut progress = Progress::new(format!("imaging and compressing {shown}"), size);
+    let (mut pos, mut cur) = (0, read(dev, 0, batch, &mut bad));
     while !cur.is_empty() {
         let next_at = pos + cur.len() as u64;
-        // Hash, write and read ahead at the same time.
-        let (next, wrote) = std::thread::scope(|s| {
-            let h = s.spawn(|| hash.update(&cur));
-            let r = s.spawn(|| read(dev, next_at, &mut bad));
-            let w = write_sparse(&mut f, pos, &cur);
-            h.join().expect("hashing thread");
-            (r.join().expect("reading thread"), w)
+        let blocks: Vec<&[u8]> = cur.chunks(xz::BLOCK).collect();
+        let done: Vec<Mutex<Option<std::io::Result<Vec<u8>>>>> =
+            blocks.iter().map(|_| Mutex::default()).collect();
+        let turn = AtomicUsize::new(0);
+        // Hash, compress and read ahead at the same time.
+        let next = std::thread::scope(|s| {
+            s.spawn(|| hash.update(&cur));
+            for _ in 0..threads {
+                s.spawn(|| loop {
+                    let n = turn.fetch_add(1, Relaxed);
+                    let Some(b) = blocks.get(n) else { break };
+                    let empty = b.len() == xz::BLOCK && b.iter().all(|&c| c == 0);
+                    let r = if empty { Ok(zeros.clone()) } else { xz::pack(b) };
+                    *done[n].lock().unwrap() = Some(r);
+                });
+            }
+            read(dev, next_at, batch, &mut bad)
         });
-        wrote.with_context(|| format!("writing {}", to.display()))?;
+        for d in done {
+            let b = d.into_inner().unwrap().context("a block was not compressed")??;
+            f.write_all(&b).with_context(|| format!("writing {}", to.display()))?;
+            packed_hash.update(&b);
+            packed += b.len() as u64;
+        }
         (pos, cur) = (next_at, next);
         progress.at(pos);
     }
     f.sync_all().with_context(|| format!("writing {}", to.display()))?;
-    let sha256 = hex(hash);
-
     drop_cache(&f);
-    f.seek(SeekFrom::Start(0))?;
-    let (mut again, mut buf, mut pos) = (Sha256::new(), vec![0; CHUNK], 0);
-    let mut progress = Progress::new(format!("verifying {}", to.display()), size);
-    loop {
-        let n = f.read(&mut buf).with_context(|| format!("verifying {}", to.display()))?;
-        if n == 0 {
-            break;
-        }
-        again.update(&buf[..n]);
-        pos += n as u64;
-        progress.at(pos);
-    }
-    let again = hex(again);
-    ensure!(again == sha256, "{} reads back differently: {again}, not {sha256}", to.display());
-    Ok(Copied { sha256, bad })
+    let sha256 = hex(hash);
+    let again = hash_all(&*xz::open(to)?, &format!("verifying {}", to.display()));
+    ensure!(
+        again.bad.is_empty() && again.sha256 == sha256,
+        "{} reads back differently: {}, not {sha256}",
+        to.display(),
+        again.sha256
+    );
+    Ok(Copied { sha256, bad, packed_sha256: hex(packed_hash), packed })
 }
 
 /// SHA-256 of a whole disk or image as it is now, with unreadable areas as zeros.
 pub fn hash(path: &Path, what: &str) -> Result<Copied> {
     drop_cache(&File::open(path).with_context(|| format!("opening {}", path.display()))?);
-    let dev = FileDev::open(path)?;
-    let mut progress = Progress::new(format!("{what} {}", path.display()), dev.size());
+    Ok(hash_all(&*xz::open(path)?, &format!("{what} {}", path.display())))
+}
+
+fn hash_all(dev: &dyn ReadAt, what: &str) -> Copied {
+    let mut progress = Progress::new(what.into(), dev.size());
     let (mut bad, mut hash) = (vec![], Sha256::new());
-    let (mut pos, mut cur) = (0, read(&dev, 0, &mut bad));
+    let (mut pos, mut cur) = (0, read(dev, 0, CHUNK, &mut bad));
     while !cur.is_empty() {
         let next_at = pos + cur.len() as u64;
         let next = std::thread::scope(|s| {
-            let r = s.spawn(|| read(&dev, next_at, &mut bad));
+            let r = s.spawn(|| read(dev, next_at, CHUNK, &mut bad));
             hash.update(&cur);
             r.join().expect("reading thread")
         });
         (pos, cur) = (next_at, next);
         progress.at(pos);
     }
-    Ok(Copied { sha256: hex(hash), bad })
+    Copied { sha256: hex(hash), bad, packed_sha256: String::new(), packed: 0 }
 }
 
 fn hex(h: Sha256) -> String {
     crate::lvm::hex(&h.finalize())
 }
 
-/// The next chunk, with unreadable parts zeroed and recorded. Empty at the end.
-fn read(dev: &dyn ReadAt, off: u64, bad: &mut Vec<(u64, u64)>) -> Vec<u8> {
-    let mut buf = vec![0; (dev.size() - off).min(CHUNK as u64) as usize];
-    if buf.is_empty() || dev.read_at(off, &mut buf).is_ok() {
-        return buf;
-    }
-    for (i, b) in buf.chunks_mut(SMALL).enumerate() {
-        let at = off + (i * SMALL) as u64;
-        if dev.read_at(at, b).is_err() {
-            b.fill(0);
-            match bad.last_mut() {
-                Some(l) if l.0 + l.1 == at => l.1 += b.len() as u64,
-                _ => bad.push((at, b.len() as u64)),
+/// The next part, with what cannot be read zeroed and recorded. Empty at the end.
+fn read(dev: &dyn ReadAt, off: u64, len: usize, bad: &mut Vec<(u64, u64)>) -> Vec<u8> {
+    let mut buf = vec![0; (dev.size() - off).min(len as u64) as usize];
+    for (n, chunk) in buf.chunks_mut(CHUNK).enumerate() {
+        let off = off + (n * CHUNK) as u64;
+        if dev.read_at(off, chunk).is_ok() {
+            continue;
+        }
+        for (i, b) in chunk.chunks_mut(SMALL).enumerate() {
+            let at = off + (i * SMALL) as u64;
+            if dev.read_at(at, b).is_err() {
+                b.fill(0);
+                match bad.last_mut() {
+                    Some(l) if l.0 + l.1 == at => l.1 += b.len() as u64,
+                    _ => bad.push((at, b.len() as u64)),
+                }
             }
         }
     }
     buf
-}
-
-/// The file already has its full length, so zeros need no writing.
-fn write_sparse(f: &mut File, pos: u64, data: &[u8]) -> std::io::Result<()> {
-    const PIECE: usize = 64 << 10;
-    for (i, p) in data.chunks(PIECE).enumerate() {
-        if p.iter().any(|&b| b != 0) {
-            f.seek(SeekFrom::Start(pos + (i * PIECE) as u64))?;
-            f.write_all(p)?;
-        }
-    }
-    Ok(())
 }
 
 /// Forget cached pages, so that verification reads the disk and not memory.

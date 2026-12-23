@@ -80,12 +80,13 @@ grep -q "TruffleHog.*FAILED.*could not read.*snap connect" "$w/r2/report.txt" ||
 # Images of the AIX disks, and only those.
 "$bin" --easy --image "$w/i" --output "$w/o5" >"$w/out" 2>&1 || fail "imaging"
 mv "$w/o5"/aromnt-report-*/ "$w/r5"
-cmp "$a" "$w/i/${a#/dev/}.img" || fail "image 1 differs"
-cmp "$b" "$w/i/${b#/dev/}.img" || fail "image 2 differs"
-(cd "$w/i" && sha256sum -c ./*.sha256 >/dev/null) || fail "image checksums"
+xz -dc "$w/i/${a#/dev/}.img.xz" | cmp "$a" - || fail "image 1 differs"
+xz -dc "$w/i/${b#/dev/}.img.xz" | cmp "$b" - || fail "image 2 differs"
+[ "$(find "$w/i" -type f | wc -l)" = 3 ] || fail "extra files with the images"
+(cd "$w/i" && sha256sum -c --strict MANIFEST.sha256 >/dev/null) || fail "image checksums"
 sum=$(sha256sum <"$a" | cut -d' ' -f1)
-[ "$(grep -c "SHA-256 of .*$sum" "$w/i/${a#/dev/}.img.info.txt")" = 3 ] || fail "hashes before, of and after"
-grep -q "block device: ${a#/dev/} (7:" "$w/i/${a#/dev/}.img.info.txt" || fail "image not attributed"
+[ "$(grep -c "SHA-256 of .*$sum" "$w/i/MANIFEST.sha256")" = 3 ] || fail "hashes before, of and after"
+grep -q "block device: ${a#/dev/} (7:" "$w/i/MANIFEST.sha256" || fail "image not attributed"
 grep -q "^0|aix-vg1/hd1:/hello|4|r/rrw-r--r--|" "$w/r5/signs/timeline.body" || fail "timeline"
 grep -q "^SIGNS OF" "$w/r5/signs/signs.txt" "$w/r5/report.txt" || fail "signs"
 # The findings name the place, and not the value.
@@ -102,11 +103,11 @@ dd if=/mnt/aix-vg1/_raw/hd3.img bs=1 skip="$off" count=20 2>/dev/null | grep -q 
 grep -q "^/mnt/aix-vg1/hd1$" "$w/r5/report.txt" || fail "browse list"
 if grep -rqE "219-09|Example-Only" "$w/r5"; then fail "the report shows a value"; fi
 # The archive opens with ordinary tools and is complete.
-mkdir "$w/x"; tar -xJf "$w"/i/aromnt-report-*.tar.xz -C "$w/x" || fail "archive"
+mkdir "$w/x"; tar -xJf "$w"/o5/aromnt-report-*.tar.xz -C "$w/x" || fail "archive"
 mv "$w"/x/aromnt-report-* "$w/x/r5"
 (cd "$w/x/r5" && sha256sum -c MANIFEST.sha256 >/dev/null) || fail "archive contents"
-cmp "$a" "$w/x/r5/images/${a#/dev/}.img" || fail "image in the archive"
-grep -q "| images/${a#/dev/}.img | $a |.*$sum | yes" "$w/x/r5/AGENTS.md" || fail "AGENTS.md"
+cmp "$w/i/MANIFEST.sha256" "$w/x/r5/images/MANIFEST.sha256" || fail "image manifest in the archive"
+grep -q "| ${a#/dev/}.img.xz | $a |.*$sum | [0-9a-f]* | yes" "$w/x/r5/AGENTS.md" || fail "AGENTS.md"
 if "$bin" --easy --image "$w/i" --output "$w/o6" >"$w/out" 2>&1; then fail "overwrote images"; fi
 grep -q "not overwriting" "$w/out" || fail "wrong reason"
 
@@ -128,6 +129,10 @@ if [ -e /mnt/forensic_data ]; then set -- --output "$w/o3"; else made=/mnt/foren
 ls "${made:-$w/o3}"/aromnt-report-*/report.txt >/dev/null || fail "default output directory"
 [ -e /mnt/aix-vg2/hd1/hello ] && [ -e /mnt/aix-vg1/keep ] || fail "mounted over existing files"
 "$bin" umount >"$w/out" 2>&1 || fail "unmount all"
+# The compressed images can be mounted as they are.
+"$bin" --easy "$w"/i/*.img.xz --output "$w/o7" >"$w/out" 2>&1 || fail "compressed images"
+[ "$(sha256sum </mnt/aix-vg2/hd1/hello)" = "$("$bin" cat hd1:/hello "$a" "$b" 2>/dev/null | sha256sum)" ] || fail "contents of compressed images"
+"$bin" umount >"$w/out" 2>&1 || fail "unmount images"
 rm /mnt/aix-vg1/keep; rmdir /mnt/aix-vg1
 if "$bin" --easy "$w/other.img" --output "$w/o4" >"$w/out" 2>&1; then fail "accepted a non-AIX disk"; fi
 [ "$(cat "$w"/disk*.img | sha256sum)" = "$before" ] || fail "evidence changed"
