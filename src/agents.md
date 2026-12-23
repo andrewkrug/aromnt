@@ -95,7 +95,8 @@ hidden directories, names made of spaces or dots, gaps or truncation in logs, an
 that disagree (a ctime later than an old mtime can mean the time was set back). Follow up every
 Malware row in `findings.tsv`. AIX programs are XCOFF, big-endian PowerPC.
 
-**6. Personal data and secrets.** Triage `findings.tsv`. The patterns are broad: expect many false
+**6. Personal data and secrets.** Types that start with `TruffleHog:` are credentials found by that
+program. They were not tested. Never try one: list them for their owner to revoke. Triage `findings.tsv`. The patterns are broad: expect many false
 positives, above all for dates, 8-17 digit numbers and health or work keywords in manuals and
 software. For each location: is it real, whose data and what kind, roughly how many people, who
 could read it (owner and mode), and is it live or deleted? Give the volume, disk, WWN and LUN for

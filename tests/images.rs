@@ -336,6 +336,7 @@ fn personal_data_is_found_and_attributed() {
         tmp: t.0.join("tmp"),
         scanner: "none".into(),
         yara_rules: None,
+        trufflehog: "none".into(),
         hash_url: None,
         hash_header: None,
     };

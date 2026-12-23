@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0 (2026-12-23)
+
+- `--easy` searches for credentials with TruffleHog if it is installed, also in binaries, archives and
+  volumes without a filesystem (paging space, dumps). It never tests them against live services
+
 ## 0.5.0 (2026-12-23)
 
 - `--easy` looks for signs of intrusion, tampering and cover-up, and writes a timeline of all

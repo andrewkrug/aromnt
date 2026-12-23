@@ -78,8 +78,8 @@ one names the volume and the disks that hold that file's data, with block device
 Values are never written, only file names, kinds and counts.
 
 The patterns are broad, so expect false positives. Card and routing numbers must have a valid check
-digit, and SSNs a valid range. Not searched: binary and larger files, volumes without a
-filesystem (paging space, dumps) and free space.
+digit, and SSNs a valid range. The patterns do not search binary and larger files, volumes without a
+filesystem (paging space, dumps) or free space.
 
 These run too if they are there; the report says what did not run:
 
@@ -87,11 +87,19 @@ These run too if they are there; the report says what did not run:
 |---|---|
 | OCR of pictures and PDFs | `tesseract`, and `pdftoppm` for PDFs |
 | Malware | `clamscan` with current signatures, or `MALWARE_SCANNER=clamdscan` |
+| Credentials | `trufflehog` in `PATH` or `/usr/local/bin`, or `TRUFFLEHOG_PATH=` its location |
 | YARA | `yara`, and `YARA_RULES_PATH=` a rule file or directory |
 | CSAM hash matching | `curl`, and `CSAM_WEBHOOK_URL=` a service you are authorised to use, with `CSAM_WEBHOOK_AUTH_HEADER=`. **This sends pictures and PDFs from the evidence to it.** It must answer `{"match": true}` or `false`. Matches go to a restricted log only, and no archive is made. |
 
 Set variables after `sudo`: `sudo YARA_RULES_PATH=/opt/rules aromnt --easy`. `PARALLEL_JOBS` sets
 the number of threads. These programs open untrusted files as root, so use a machine kept for that.
+
+[TruffleHog](https://github.com/trufflesecurity/trufflehog) is not included and not installed for you.
+Where it is present, it also searches binaries, archives, larger files, and volumes without a
+filesystem such as paging space and dumps. Its findings are in the same report, as
+`TruffleHog: AWS` and so on, without the credential itself. It is run so that it **never tests a
+credential** against the live service: that would be a login with someone else's key, and could warn
+an intruder.
 
 ### Images
 

@@ -501,14 +501,14 @@ pub fn vg(pps: &[usize], lvs: &[LvSpec]) -> Vec<Img> {
 /// The volume group used by both the tests and the FUSE check: hd1 (jfs2,
 /// scattered over two disks), hd2 (jfs, mirrored), hd3 (contiguous raw).
 pub fn sample_vg() -> Vec<Img> {
-    build_vg(jfs2(2048), jfs1(16 << 20, 1024))
+    build_vg(jfs2(2048), jfs1(16 << 20, 1024), &pattern(3, 2 * PP))
 }
 
 pub fn sample_vg_with_deletions() -> Vec<Img> {
     let (mut a, mut b) = (jfs2(2048), jfs1(16 << 20, 1024));
     jfs2_delete_big(&mut a);
     jfs1_delete_single(&mut b);
-    build_vg(a, b)
+    build_vg(a, b, &pattern(3, 2 * PP))
 }
 
 /// Made-up personal data.
@@ -523,6 +523,9 @@ fn overwrite(i: &mut Img, old: &[u8], text: &str) {
 }
 
 /// Personal data in hd1:/hello, and in hd2:/single, which is deleted.
+/// Made up.
+pub const SECRET_RAW: &str = "\npostgres://alice:Example-Only-7Qzw4@db.example.com:5432/pay\n";
+
 pub fn sample_vg_with_pii() -> Vec<Img> {
     let (mut a, mut b) = (jfs2(2048), jfs1(16 << 20, 1024));
     overwrite(&mut a, &pattern(4, 5000), PII_LIVE);
@@ -531,10 +534,13 @@ pub fn sample_vg_with_pii() -> Vec<Img> {
     }
     jfs2_delete_big(&mut a);
     jfs1_delete_single(&mut b);
-    build_vg(a, b)
+    // As in paging space: a credential between bytes that mean nothing.
+    let mut c = pattern(3, 2 * PP);
+    c[5000..5000 + SECRET_RAW.len()].copy_from_slice(SECRET_RAW.as_bytes());
+    build_vg(a, b, &c)
 }
 
-fn build_vg(a: Img, b: Img) -> Vec<Img> {
+fn build_vg(a: Img, b: Img, c: &[u8]) -> Vec<Img> {
     vg(
         &[40, 30],
         &[
@@ -553,12 +559,7 @@ fn build_vg(a: Img, b: Img) -> Vec<Img> {
                 map: (0..16).map(|n| vec![(0, 10 + n), (1, 10 + n)]).collect(),
                 stripe: None,
             },
-            LvSpec {
-                name: "hd3",
-                data: &pattern(3, 2 * PP),
-                map: vec![vec![(0, 35)], vec![(0, 36)]],
-                stripe: None,
-            },
+            LvSpec { name: "hd3", data: c, map: vec![vec![(0, 35)], vec![(0, 36)]], stripe: None },
         ],
     )
 }

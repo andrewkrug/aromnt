@@ -1,7 +1,7 @@
 //! Search files, live and deleted, for personal data, secrets and malware.
 //!
 //! Patterns run natively on file contents read straight from the disks. OCR, ClamAV,
-//! YARA and hash matching use programs or a service from outside, through the mount,
+//! YARA, TruffleHog and hash matching use programs or a service from outside, through the mount,
 //! and only if they are there. Reports name files and kinds of data, never the values.
 
 use crate::deleted::Data;
@@ -36,6 +36,10 @@ pub const CATEGORIES: [(&str, &str); 9] = [
 ];
 pub const MALWARE: &str = "Malware / Virus Signatures";
 pub const YARA: &str = "YARA Rule Matches";
+/// Start of the labels of what TruffleHog finds; its name for the kind follows.
+const TRUFFLEHOG: &str = "TruffleHog: ";
+/// Shown as the path of something found in a volume without a filesystem.
+const WHOLE: &[u8] = b"(the volume itself)";
 
 #[derive(Clone, Copy, PartialEq)]
 enum On {
@@ -360,9 +364,9 @@ pub struct Target<'a> {
 pub struct Finding {
     pub label: String,
     pub category: &'static str,
-    /// text, name, ocr, clamav or yara
+    /// text, name, ocr, clamav, yara or trufflehog
     pub method: &'static str,
-    /// Signature or rule that matched, for malware.
+    /// Signature or rule that matched, for malware; where in the file, for credentials.
     pub detail: String,
     pub matches: u64,
     pub group: String,
@@ -396,6 +400,7 @@ pub struct Config {
     pub tmp: PathBuf,
     pub scanner: String,
     pub yara_rules: Option<PathBuf>,
+    pub trufflehog: PathBuf,
     pub hash_url: Option<String>,
     pub hash_header: Option<String>,
 }
@@ -410,6 +415,12 @@ impl Config {
             tmp,
             scanner: var("MALWARE_SCANNER").unwrap_or("clamscan".into()),
             yara_rules: var("YARA_RULES_PATH").map(Into::into),
+            trufflehog: match var("TRUFFLEHOG_PATH") {
+                Some(p) => p.into(),
+                // On RHEL, sudo leaves /usr/local/bin out of PATH.
+                None if !have("trufflehog") => "/usr/local/bin/trufflehog".into(),
+                None => "trufflehog".into(),
+            },
             hash_url: var("CSAM_WEBHOOK_URL"),
             hash_header: var("CSAM_WEBHOOK_AUTH_HEADER"),
         }
@@ -655,11 +666,12 @@ pub fn scan(targets: &[Target], cfg: &Config) -> Outcome {
         })
         .collect();
     out.notes.push(format!(
-        "volumes without a filesystem, and free space inside filesystems: NOT SEARCHED ({})",
+        "patterns in volumes without a filesystem, and free space inside filesystems: NOT SEARCHED ({})",
         if raw.is_empty() { "no such volumes".into() } else { raw.join(", ") }
     ));
     malware(targets, cfg, &mut out);
     yara(targets, cfg, &mut out);
+    trufflehog(targets, cfg, &mut out);
     out.notes.push(match (&cfg.hash_url, tools.hash) {
         (None, _) => "CSAM hash matching: NOT RUN (CSAM_WEBHOOK_URL not set)".into(),
         (_, false) => "CSAM hash matching: NOT RUN (curl not found, or nothing mounted)".into(),
@@ -675,7 +687,10 @@ pub fn scan(targets: &[Target], cfg: &Config) -> Outcome {
 // ------------------------------------------------------------ outside programs
 
 fn have(program: &str) -> bool {
-    let p = Path::new(program);
+    have_at(Path::new(program))
+}
+
+fn have_at(p: &Path) -> bool {
     if p.is_absolute() {
         return p.is_file();
     }
@@ -684,7 +699,16 @@ fn have(program: &str) -> bool {
 
 /// Run a program and return its exit code and output. Evidence can make one hang.
 fn run(cmd: &mut Command, input: &[u8], limit: Option<Duration>) -> Result<(Option<i32>, Vec<u8>)> {
-    let mut c = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    run_with(cmd, input, limit, Stdio::null())
+}
+
+fn run_with(
+    cmd: &mut Command,
+    input: &[u8],
+    limit: Option<Duration>,
+    errors: Stdio,
+) -> Result<(Option<i32>, Vec<u8>)> {
+    let mut c = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(errors).spawn()?;
     // All input here is small enough for the pipe's buffer.
     let _ = c.stdin.take().context("no stdin")?.write_all(input);
     let mut pipe = c.stdout.take().context("no stdout")?;
@@ -770,6 +794,28 @@ fn trace(t: &Target, path: &[u8], label: &str, method: &'static str, detail: Str
     let rel = Path::new(OsStr::from_bytes(path)).strip_prefix(t.mount.as_ref()?).ok()?;
     let mut parts = rel.as_os_str().as_bytes().splitn(2, |&c| c == b'/');
     let (first, rest) = (parts.next()?, parts.next()?);
+    if first == b"_raw" {
+        let name = rest.strip_suffix(b".img")?;
+        let v = t.set.volumes.iter().find(|v| v.name.as_bytes() == name)?;
+        let mut disks = BTreeSet::new();
+        v.dev.origin(0, v.dev.size(), &mut disks);
+        return Some(Finding {
+            label: label.into(),
+            category: "Malware",
+            method,
+            detail,
+            matches: 1,
+            group: t.name.clone(),
+            volume: v.name.clone(),
+            path: WHOLE.to_vec(),
+            ino: 0,
+            deleted: false,
+            reused: false,
+            disks,
+        });
+    }
+    // Programs that write JSON cannot give names that are not UTF-8 exactly.
+    let same = |real: &[u8], given: &[u8]| real == given || String::from_utf8_lossy(real).as_bytes() == given;
     let deleted = first == b"_deleted";
     let (volume, inside) = if deleted {
         let mut p = rest.splitn(2, |&c| c == b'/');
@@ -779,11 +825,11 @@ fn trace(t: &Target, path: &[u8], label: &str, method: &'static str, detail: Str
     };
     let v = t.set.volumes.iter().find(|v| v.name.as_bytes() == volume)?;
     let fs = fs_of(v)?;
-    let gone = v.deleted.iter().find(|d| deleted && d.file_name() == inside);
+    let gone = v.deleted.iter().find(|d| deleted && same(&d.file_name(), &inside));
     let ino = match gone {
         Some(d) => d.attr.ino,
         None => inside.split(|&c| c == b'/').filter(|c| !c.is_empty()).try_fold(ROOT_INO, |i, c| {
-            fs.readdir(i).ok()?.into_iter().find(|e| e.name == c).map(|e| e.ino)
+            fs.readdir(i).ok()?.into_iter().find(|e| same(&e.name, c)).map(|e| e.ino)
         })?,
     };
     Some(Finding {
@@ -896,6 +942,80 @@ fn yara(targets: &[Target], cfg: &Config, out: &mut Outcome) {
     out.notes.push(n);
 }
 
+/// Look for credentials with TruffleHog, if it is installed.
+///
+/// It is told not to verify: that would log in to other people's systems with keys from
+/// the evidence, and warn whoever watches them. Its output holds the secrets themselves,
+/// so only the kind and place are taken from it.
+fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
+    let what = "TruffleHog credential scan";
+    if !have_at(&cfg.trufflehog) || targets.iter().all(|t| t.mount.is_none()) {
+        return out.notes.push(format!("{what}: NOT RUN (program not found, or nothing mounted)"));
+    }
+    // Lines can be marked to be ignored; evidence should not get to decide that.
+    let help =
+        run(Command::new(&cfg.trufflehog).args(["filesystem", "--help"]), b"", Some(Duration::from_secs(60)));
+    let no_ignore = help.is_ok_and(|(_, h)| h.windows(13).any(|w| w == b"no-ignore-tag"));
+    let (mut lost, mut trouble, mut raw) = (0, false, 0);
+    for t in targets {
+        let Some(mount) = &t.mount else { continue };
+        eprintln!("running TruffleHog on {}", t.name);
+        let mut c = Command::new(&cfg.trufflehog);
+        c.args(["filesystem", "--json", "--no-verification", "--no-update"]);
+        c.arg(format!("--concurrency={}", cfg.jobs)).args(no_ignore.then_some("--no-ignore-tag"));
+        c.args(mounted_dirs(t));
+        // Paging space and dumps hold pieces of memory.
+        for v in t.set.volumes.iter().filter(|v| fs_of(v).is_none()) {
+            c.arg(mount.join("_raw").join(format!("{}.img", v.name)));
+            raw += 1;
+        }
+        // It unpacks archives into temporary files, which must not stay behind.
+        c.env("TMPDIR", &cfg.tmp);
+        let log = cfg.tmp.join("trufflehog.log");
+        let started = std::fs::create_dir_all(&cfg.tmp)
+            .and_then(|_| std::fs::File::create(&log))
+            .map_err(Into::into)
+            .and_then(|l| run_with(&mut c, b"", None, l.into()));
+        let Ok((code, text)) = started else {
+            trouble = true;
+            continue;
+        };
+        // Failures inside a scan show only in its log.
+        let log = std::fs::read(&log).unwrap_or_default();
+        trouble |= code != Some(0) || log.windows(15).any(|w| w == br#""level":"error""#);
+        // (file, kind) -> (matches, first line)
+        let mut found: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
+        for l in text.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
+            let j: serde_json::Value = serde_json::from_slice(l).unwrap_or_default();
+            let at = &j["SourceMetadata"]["Data"]["Filesystem"];
+            match (at["file"].as_str(), j["DetectorName"].as_str()) {
+                (Some(f), Some(kind)) => {
+                    let line = at["line"].as_u64().unwrap_or(0);
+                    let e = found.entry((f.into(), kind.into())).or_insert((0, line));
+                    *e = (e.0 + 1, e.1.min(line));
+                }
+                _ => lost += 1,
+            }
+        }
+        for ((file, kind), (n, line)) in found {
+            let label = format!("{TRUFFLEHOG}{kind}");
+            match trace(t, file.as_bytes(), &label, "trufflehog", format!("first at line {line}")) {
+                Some(f) => out.findings.push(Finding { category: "Secrets", matches: n, ..f }),
+                None => lost += n,
+            }
+        }
+    }
+    let mut n =
+        format!("{what}: run on files and {raw} volumes without a filesystem; credentials NOT tested");
+    if trouble {
+        n += "; it reported errors, so it may be INCOMPLETE";
+    }
+    if lost > 0 {
+        n += &format!("; {lost} matches could not be traced to a file");
+    }
+    out.notes.push(n);
+}
+
 /// A file: group, volume, deleted or not, inode.
 type FileKey<'a> = (&'a str, &'a str, bool, u64);
 
@@ -908,6 +1028,9 @@ pub fn by_label(out: &Outcome) -> Vec<(String, &'static str, usize)> {
     let mut labels: Vec<(String, &'static str)> =
         rules().iter().map(|r| (r.label.to_string(), r.category)).collect();
     labels.extend([(MALWARE.into(), "Malware"), (YARA.into(), "Malware")]);
+    let more: BTreeSet<&str> =
+        out.findings.iter().map(|f| &*f.label).filter(|l| l.starts_with(TRUFFLEHOG)).collect();
+    labels.extend(more.into_iter().map(|l| (l.to_string(), "Secrets")));
     labels
         .into_iter()
         .map(|(l, c)| {

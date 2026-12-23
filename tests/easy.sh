@@ -16,6 +16,20 @@ ro() { [ "$(blockdev --getro "$1")" = "$2" ] || fail "$3"; }
 
 cp "$img/disk0.img" "$img/disk1.img" "$w"
 unset YARA_RULES_PATH CSAM_WEBHOOK_URL || true
+# Stands in for TruffleHog, unless TRUFFLEHOG_PATH names the real one.
+if [ -z "${TRUFFLEHOG_PATH:-}" ]; then
+  cat >"$w/trufflehog" <<'EOF'
+#!/bin/sh
+case " $* " in *" --help "*) echo "--[no-]no-ignore-tag"; exit ;; esac
+case " $* " in *" --no-verification "*) ;; *) exit 9 ;; esac
+for f; do
+  if [ -f "$f" ] && grep -qa "postgres://" "$f"; then
+    echo '{"SourceMetadata":{"Data":{"Filesystem":{"file":"'"$f"'","line":2}}},"DetectorName":"Postgres","Raw":"Example-Only"}'
+  fi
+done
+EOF
+  chmod +x "$w/trufflehog"; export TRUFFLEHOG_PATH="$w/trufflehog"
+fi
 before=$(cat "$w"/disk*.img | sha256sum)
 loop "$w/disk0.img"; a=$l
 # This disk has 1 MiB of something else in front.
@@ -64,6 +78,9 @@ grep -q "^SIGNS OF" "$w/r5/signs/signs.txt" "$w/r5/report.txt" || fail "signs"
 # The findings name the place, and not the value.
 grep -q "A1 - Social.*hd1.*live.*/hello.*$a" "$w/r5/pii/findings.tsv" || fail "live PII"
 grep -q "D1 - Username.*hd2.*deleted.*18_single" "$w/r5/pii/findings.tsv" || fail "deleted PII"
+grep -q "TruffleHog: Postgres.*hd3.*(the volume itself).*$a" "$w/r5/pii/findings.tsv" || fail "TruffleHog"
+grep -q "TruffleHog credential scan: run on files and 1 volumes.*NOT tested$" "$w/r5/report.txt" || fail "TruffleHog note"
+[ ! -e "$w/r5/pii/tmp" ] || fail "temporary files left"
 if grep -rqE "219-09|Example-Only" "$w/r5"; then fail "the report shows a value"; fi
 # The archive opens with ordinary tools and is complete.
 mkdir "$w/x"; tar -xJf "$w/i/r5.tar.xz" -C "$w/x" || fail "archive"
