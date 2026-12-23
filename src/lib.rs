@@ -1,9 +1,14 @@
 pub mod deleted;
 pub mod dev;
+pub mod diskid;
 pub mod fs;
 #[cfg(target_os = "linux")]
 pub mod fusefs;
+pub mod image;
 pub mod jfs1;
 pub mod jfs2;
 pub mod lvm;
+pub mod package;
+pub mod pii;
+pub mod pii_report;
 pub mod volumes;

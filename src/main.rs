@@ -18,12 +18,23 @@ mod easy;
 #[command(version, arg_required_else_help = true, args_conflicts_with_subcommands = true)]
 struct Cli {
     /// Do everything: find attached AIX disks (or use those given), set them read-only,
-    /// write a report and lists of deleted files, and leave them mounted in /mnt/aix-*
+    /// report on them, list deleted files, search for personal data, leave them mounted in
+    /// /mnt/aix-*, and pack the results in one archive
     #[arg(long, value_name = "DISK", num_args = 0..)]
     easy: Option<Vec<PathBuf>>,
     /// Where --easy writes its report; must not exist [default: ./aromnt-report-TIME]
     #[arg(long, value_name = "DIR", requires = "easy")]
     report_dir: Option<PathBuf>,
+    /// With --easy: also copy each whole AIX disk to DIR as a raw image, like dd, with its
+    /// SHA-256 before and after, and put the archive there
+    #[arg(long, value_name = "DIR", requires = "easy")]
+    image: Option<PathBuf>,
+    /// With --easy: do not search files for personal data, secrets and malware
+    #[arg(long, requires = "easy")]
+    no_pii: bool,
+    /// With --easy: do not make the compressed archive (.tar.xz) of the results
+    #[arg(long, requires = "easy")]
+    no_package: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -188,9 +199,20 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     if let Some(disks) = cli.easy {
         #[cfg(target_os = "linux")]
-        return easy::run(&disks, cli.report_dir);
+        return easy::run(
+            &disks,
+            easy::Choices {
+                report: cli.report_dir,
+                images: cli.image,
+                pii: !cli.no_pii,
+                package: !cli.no_package,
+            },
+        );
         #[cfg(not(target_os = "linux"))]
-        bail!("--easy is only supported on Linux (given {} disks, {:?})", disks.len(), cli.report_dir);
+        {
+            let _ = (disks, cli.report_dir, cli.image, cli.no_pii, cli.no_package);
+            bail!("--easy is only supported on Linux");
+        }
     }
     let mut out = std::io::stdout().lock();
     match cli.cmd.ok_or_else(|| anyhow!("nothing to do; see --help"))? {

@@ -288,6 +288,104 @@ fn searches_for_a_disk_that_starts_late() {
     check_jfs2(fs_of(&s, "scan_500000"));
 }
 
+/// Fails any read that touches `bad`.
+struct Failing(Vec<u8>, std::ops::Range<u64>);
+impl ReadAt for Failing {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+        let end = off + buf.len() as u64;
+        anyhow::ensure!(end <= self.1.start || off >= self.1.end, "medium error");
+        buf.copy_from_slice(&self.0[off as usize..end as usize]);
+        Ok(())
+    }
+}
+
+#[test]
+fn images_are_exact_and_record_unreadable_areas() {
+    let (t, _) = Tmp::new("image", &[]);
+    // Several chunks, an odd length, and a run of zeros.
+    let mut data = pattern(9, (17 << 20) + 777);
+    data[1 << 20..3 << 20].fill(0);
+    let out = t.0.join("good");
+    let c = aromnt::image::copy(&Mem(data.clone()), &out, "test").unwrap();
+    assert!(c.bad.is_empty());
+    assert!(std::fs::read(&out).unwrap() == data);
+    // Never overwrites.
+    assert!(aromnt::image::copy(&Mem(data.clone()), &out, "test").is_err());
+
+    // Unreadable across a chunk boundary: one area, rounded out to 4 KiB.
+    let edge = 8u64 << 20;
+    let out = t.0.join("bad");
+    let c = aromnt::image::copy(&Failing(data.clone(), edge - 100..edge + 5000), &out, "test").unwrap();
+    assert_eq!(c.bad, [(edge - 4096, 4096 * 3)]);
+    data[edge as usize - 4096..edge as usize + 8192].fill(0);
+    assert!(std::fs::read(&out).unwrap() == data);
+}
+
+#[test]
+fn personal_data_is_found_and_attributed() {
+    use aromnt::{package, pii, pii_report};
+    let (t, p) = Tmp::new("pii", &sample_vg_with_pii());
+    let mut set = Set::open(&p, &Options::default()).unwrap();
+    set.find_deleted();
+    let targets = [pii::Target { name: "aix-vg1".into(), vgid: "abc".into(), set: &set, mount: None }];
+    let cfg = pii::Config {
+        jobs: 3,
+        tmp: t.0.join("tmp"),
+        scanner: "none".into(),
+        yara_rules: None,
+        hash_url: None,
+        hash_header: None,
+    };
+    let o = pii::scan(&targets, &cfg);
+    let of = |path: &[u8]| -> Vec<&pii::Finding> { o.findings.iter().filter(|f| f.path == path).collect() };
+    let live = of(b"/hello");
+    let kinds = |f: &[&pii::Finding]| f.iter().map(|f| f.label[..3].to_string()).collect::<Vec<_>>();
+    assert_eq!(kinds(&live), ["A1 ", "C1i"], "{:#?}", o.findings);
+    // hello is in the first logical partition of hd1, which is on the first disk only.
+    assert!(live.iter().all(|f| f.volume == "hd1" && !f.deleted && f.disks.iter().eq([&p[0]])));
+    // hd2 is mirrored: both disks hold the data.
+    let gone = of(b"18_single");
+    assert_eq!(kinds(&gone), ["D1 ", "E2 "]);
+    assert!(gone.iter().all(|f| f.volume == "hd2" && f.deleted && f.disks.iter().eq([&p[0], &p[1]])));
+    assert_eq!(o.findings.len(), 4);
+
+    let ids = [(p[0].clone(), aromnt::diskid::DiskId { wwn: vec!["naa.123".into()], ..Default::default() })];
+    let about = pii_report::About { ids: &ids.into(), targets: &targets, time: "now" };
+    let dir = t.0.join("report");
+    std::fs::create_dir(&dir).unwrap();
+    pii_report::write(&dir, &o, &about).unwrap();
+    for f in ["pii_report.txt", "pii_report.html", "findings.tsv"] {
+        let s = std::fs::read_to_string(dir.join(f)).unwrap();
+        assert!(s.contains("naa.123") && s.contains("/hello") && s.contains("hd2"), "{f}");
+        for value in ["219-09", "4111", "Example-Only"] {
+            assert!(!s.contains(value), "{f} shows a value");
+        }
+    }
+
+    // Pack an image and a report, unpack with a separate reader, compare.
+    let items = [(&p[0], "images/a.img"), (&dir.join("findings.tsv"), "report/findings.tsv")]
+        .map(|(f, to)| package::Item { from: f.clone(), to: to.into(), sha256: None });
+    let xz = t.0.join("out.tar.xz");
+    let packed = package::create(&xz, "case", &items).unwrap();
+    assert!(packed.size < packed.unpacked / 5, "{} of {}", packed.size, packed.unpacked);
+    assert!(package::create(&xz, "case", &items).is_err());
+    let r = lzma_rust2::XzReader::new(std::fs::File::open(&xz).unwrap(), true);
+    let mut names = vec![];
+    for e in tar::Archive::new(r).entries().unwrap() {
+        let mut e = e.unwrap();
+        names.push(e.path().unwrap().display().to_string());
+        let mut b = vec![];
+        std::io::Read::read_to_end(&mut e, &mut b).unwrap();
+        if names.len() == 1 {
+            assert!(b == std::fs::read(&p[0]).unwrap());
+        }
+    }
+    assert_eq!(names, ["case/images/a.img", "case/report/findings.tsv", "case/MANIFEST.sha256"]);
+}
+
 #[test]
 fn striped_volume() {
     let data = pattern(9, 4 * PP);
@@ -383,7 +481,7 @@ fn corruption_never_panics() {
 #[ignore]
 fn write_sample_disks() {
     let dir = PathBuf::from(std::env::var("AROMNT_OUT").expect("AROMNT_OUT"));
-    for (n, d) in sample_vg_with_deletions().into_iter().enumerate() {
+    for (n, d) in sample_vg_with_pii().into_iter().enumerate() {
         std::fs::write(dir.join(format!("disk{n}.img")), d.0).unwrap();
     }
 }

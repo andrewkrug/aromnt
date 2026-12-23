@@ -35,12 +35,68 @@ the second line, to avoid searching others.
    `_deleted/`: `/mnt/aix-rootvg`, `/mnt/aix-vg1` and so on. AIX does not store VG names on
    the disk; the report shows which disks each one is.
 
+4. searches the files for personal data, secrets and malware (`--no-pii` to leave out),
+5. with `--image DIR`, copies each disk to a raw image,
+6. packs all of it in one archive (`--no-package` to leave out).
+
 Disks that this system is using, or that hold nothing from AIX, are listed and not changed.
 Every inode is read, so large disks take a while. Only root can see the mounts. They do not
 come back after a reboot; run it again. To unmount: `umount /mnt/aix-*`.
 
 A kernel read-only flag is not a write blocker: use one if you have it. The report contains
 names and IDs from the disks, so treat it as evidence.
+
+### Personal data, secrets and malware
+
+Every regular file, live or deleted, that looks like text and is up to 50 MiB is searched for
+41 kinds of data: government IDs, birth, financial, credential, health and work data, keys and
+others. Results are in `pii/` in the report directory, as text, HTML and `findings.tsv`. **Each
+one names the volume and the disks that hold that file's data, with block device, WWN and LUN.**
+Values are never written, only file names, kinds and counts.
+
+The patterns are broad, so expect false positives. Card and routing numbers must have a valid check
+digit, and SSNs a valid range. Not searched: binary and larger files, volumes without a
+filesystem (paging space, dumps) and free space.
+
+These run too if they are there; the report says what did not run:
+
+| Check | Needs |
+|---|---|
+| OCR of pictures and PDFs | `tesseract`, and `pdftoppm` for PDFs |
+| Malware | `clamscan` with current signatures, or `MALWARE_SCANNER=clamdscan` |
+| YARA | `yara`, and `YARA_RULES_PATH=` a rule file or directory |
+| CSAM hash matching | `curl`, and `CSAM_WEBHOOK_URL=` a service you are authorised to use, with `CSAM_WEBHOOK_AUTH_HEADER=`. **This sends pictures and PDFs from the evidence to it.** It must answer `{"match": true}` or `false`. Matches go to a restricted log only, and no archive is made. |
+
+Set variables after `sudo`: `sudo YARA_RULES_PATH=/opt/rules aromnt --easy`. `PARALLEL_JOBS` sets
+the number of threads. These programs open untrusted files as root, so use a machine kept for that.
+
+### Images
+
+    sudo aromnt --easy --image /evidence/case1              # with disk names as well, if you like
+
+This also copies each AIX disk to `/evidence/case1/NAME.img`: all of it, byte for byte, as `dd`
+would. The SHA-256 of the disk is taken before and again after, and the image is read back to
+check it. All three are in `NAME.img.info.txt` and the report, with the block device, WWN, LUN and
+serial number of the disk. That reads the disk three times.
+
+The directory needs free space for the full size of the disks; blocks of zeros then take none.
+Nothing is overwritten. If the hashes differ, or areas cannot be read, the report says so and
+the exit status is not 0. Unreadable areas are zeros in the image and are listed in
+`NAME.img.errors.txt`. An image called `.partial` was not finished: delete it and run again. For a disk that is failing,
+image it first with a tool such as `ddrescue`, then run aromnt on the image.
+
+### The archive
+
+The last step makes `aromnt-report-TIME.tar.xz`, next to the report or in the `--image` directory,
+with the report, the findings, the images and a `MANIFEST.sha256`. `tar -xJf` opens it.
+It uses the strongest xz setting, which is slow: hours for large disks. The images stay in place as
+well, so allow for both.
+
+`AGENTS.md` in it is a guide for an analyst or an AI agent on another machine: what is there, rules
+for handling it, what to examine on an AIX system, and tables of this case's disks and volumes.
+
+**The archive is not encrypted** and can hold everything that was on the disks. Encrypt it before
+it leaves the machine, for example with `gpg -c`.
 
 ## SAN LUNs
 
@@ -81,6 +137,18 @@ fail. Raw images work the same as devices, as does an image of a single LV.
 
     /mnt/aix/hd4/...          each filesystem, by LV name
     /mnt/aix/_raw/hd4.img     each LV as an image, for hashing or other tools
+
+The `.img` files are not from the AIX system and take no space: each is a view of one logical
+volume, made as it is read. They are there for every LV, with or without a filesystem:
+
+| LV | What it is |
+|---|---|
+| `hd4` `hd2` `hd9var` `hd3` `hd1` `hd10opt` `hd11admin` `livedump` | filesystems `/` `/usr` `/var` `/tmp` `/home` `/opt` `/admin` `/var/adm/ras/livedump`, also mounted as directories |
+| `fslv00`, `lv00`, ... | filesystems with a default name; `/etc/filesystems` in `hd4` says where they were mounted |
+| `hd5` | boot image |
+| `hd6` | paging space: can hold pieces of memory |
+| `hd8` | JFS2 log |
+| `lg_dumplv` | system dump device: can hold a memory dump |
 
 Without mounting: `aromnt ls hd4:/etc DISK...`, `aromnt cat hd4:/etc/passwd DISK...`,
 `aromnt stat hd4:/etc/passwd DISK...` (decoded inode plus hex; also `hd4:#1234`).

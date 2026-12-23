@@ -511,6 +511,29 @@ pub fn sample_vg_with_deletions() -> Vec<Img> {
     build_vg(a, b)
 }
 
+/// Made-up personal data.
+pub const PII_LIVE: &str = "name: Test Person\nSSN: 219-09-9999\ncard 4111 1111 1111 1111\n";
+pub const PII_DELETED: &str = "user=svc_backup\npassword=Example-Only-1\ndiagnosis: none\n";
+
+/// Replace the start of a file's data, known by its pattern, with text.
+fn overwrite(i: &mut Img, old: &[u8], text: &str) {
+    let at = i.0.windows(512).step_by(512).position(|w| w == &old[..512]).unwrap() * 512;
+    i.0[at..at + old.len()].fill(b' ');
+    i.put(at, text.as_bytes());
+}
+
+/// Personal data in hd1:/hello, and in hd2:/single, which is deleted.
+pub fn sample_vg_with_pii() -> Vec<Img> {
+    let (mut a, mut b) = (jfs2(2048), jfs1(16 << 20, 1024));
+    overwrite(&mut a, &pattern(4, 5000), PII_LIVE);
+    for (n, c) in pattern(18, 100_000).chunks(B).enumerate() {
+        overwrite(&mut b, c, if n == 0 { PII_DELETED } else { "" });
+    }
+    jfs2_delete_big(&mut a);
+    jfs1_delete_single(&mut b);
+    build_vg(a, b)
+}
+
 fn build_vg(a: Img, b: Img) -> Vec<Img> {
     vg(
         &[40, 30],

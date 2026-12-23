@@ -1,6 +1,6 @@
 [package]
 name = "aromnt"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "Read-only access to AIX disks (LVM, JFS, JFS2) on Linux for forensic analysis"
 license = "Apache-2.0"
@@ -11,6 +11,10 @@ categories = ["filesystem", "command-line-utilities"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+lzma-rust2 = "0.27.0"
+regex = "1.13.2"
+sha2 = "0.11"
+tar = { version = "0.4.47", default-features = false }
 
 # default-features = false selects fuser's pure-Rust mount path: no libfuse needed
 # on the target machine.

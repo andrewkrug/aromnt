@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0 (2026-12-23)
+
+- `--easy` searches live and deleted files for personal data, secrets and malware. Each finding
+  names the volume and the disks, with WWN and LUN, that hold the file. `--no-pii` leaves it out
+- `--easy --image DIR` also makes a raw image of each AIX disk, with SHA-256 of the disk before
+  and after and of the image
+- `--easy` packs its results in one `.tar.xz` with an `AGENTS.md` guide for analysis elsewhere.
+  `--no-package` leaves it out
+- The report gives block device, WWN, LUN, serial number and model of each disk
+
 ## 0.3.1 (2026-12-22)
 
 - Documentation only: using SAN LUNs, and what to do when one does not mount

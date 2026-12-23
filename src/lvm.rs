@@ -6,7 +6,8 @@
 
 use crate::dev::{be16, be32, text, Dev, ReadAt, Slice};
 use anyhow::{bail, ensure, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 const SECTOR: u64 = 512;
 const PSN_LVM_REC: u64 = 7;
@@ -316,6 +317,21 @@ impl LvDev {
 impl ReadAt for LvDev {
     fn size(&self) -> u64 {
         self.lps.len() as u64 * self.pp_size
+    }
+    fn origin(&self, off: u64, len: u64, out: &mut BTreeSet<PathBuf>) {
+        let end = off.saturating_add(len).min(self.size());
+        let mut off = off;
+        while off < end {
+            let (lp, o, run) = self.locate(off);
+            for (i, pp) in self.lps[lp].iter().enumerate() {
+                if self.mirror.is_none_or(|m| m == i) {
+                    if let Some(d) = &self.disks[pp.pv] {
+                        d.origin(pp.off + o, run.min(end - off), out);
+                    }
+                }
+            }
+            off += run;
+        }
     }
     fn read_at(&self, mut off: u64, mut buf: &mut [u8]) -> Result<()> {
         ensure!(

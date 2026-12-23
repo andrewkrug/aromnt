@@ -1,16 +1,20 @@
 //! Read-only block sources. Nothing in this crate opens evidence for writing.
 
 use anyhow::{ensure, Context, Result};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub trait ReadAt: Send + Sync {
     fn size(&self) -> u64;
     /// Fill `buf` completely from `off`, or fail. Never pads with zeros.
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()>;
+
+    /// Add the disks or images that hold these bytes, counting every mirror copy.
+    fn origin(&self, _off: u64, _len: u64, _out: &mut BTreeSet<PathBuf>) {}
 
     fn read_vec(&self, off: u64, len: usize) -> Result<Vec<u8>> {
         let end = off.checked_add(len as u64);
@@ -30,6 +34,7 @@ pub type Dev = Arc<dyn ReadAt>;
 pub struct FileDev {
     f: File,
     size: u64,
+    path: PathBuf,
 }
 
 impl FileDev {
@@ -38,13 +43,16 @@ impl FileDev {
         let mut f = File::open(p).with_context(|| format!("opening {}", p.display()))?;
         let size = f.seek(SeekFrom::End(0)).with_context(|| format!("sizing {}", p.display()))?;
         ensure!(size > 0, "{} is empty or not a disk/image", p.display());
-        Ok(Self { f, size })
+        Ok(Self { f, size, path: p.into() })
     }
 }
 
 impl ReadAt for FileDev {
     fn size(&self) -> u64 {
         self.size
+    }
+    fn origin(&self, _: u64, _: u64, out: &mut BTreeSet<PathBuf>) {
+        out.insert(self.path.clone());
     }
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
         self.f.read_exact_at(buf, off).with_context(|| format!("reading {} bytes at {off:#x}", buf.len()))
@@ -61,6 +69,9 @@ pub struct Slice {
 impl ReadAt for Slice {
     fn size(&self) -> u64 {
         self.len
+    }
+    fn origin(&self, off: u64, len: u64, out: &mut BTreeSet<PathBuf>) {
+        self.inner.origin(self.start.saturating_add(off), len, out);
     }
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<()> {
         ensure!(

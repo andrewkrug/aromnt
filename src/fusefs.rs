@@ -380,6 +380,19 @@ pub fn set_read_only(f: &std::fs::File) -> Result<()> {
     Ok(())
 }
 
+/// Bytes that can still be written to the filesystem holding `p`.
+pub fn free_space(p: &Path) -> Result<u64> {
+    let c = CString::new(p.as_os_str().as_bytes())?;
+    // SAFETY: statvfs fills the struct it is given.
+    let v = unsafe {
+        let mut v: libc::statvfs = std::mem::zeroed();
+        let r = libc::statvfs(c.as_ptr(), &mut v);
+        anyhow::ensure!(r == 0, "{}: {}", p.display(), std::io::Error::last_os_error());
+        v
+    };
+    Ok(v.f_bavail as u64 * v.f_frsize as u64)
+}
+
 pub fn is_writable_block_device(p: &Path) -> bool {
     let Ok(f) = std::fs::File::open(p) else { return false };
     if !f.metadata().is_ok_and(|m| m.file_type().is_block_device()) {

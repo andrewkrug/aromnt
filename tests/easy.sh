@@ -15,6 +15,7 @@ loop() { l=$(losetup -f --show "$1"); loops="$loops $l"; }
 ro() { [ "$(blockdev --getro "$1")" = "$2" ] || fail "$3"; }
 
 cp "$img/disk0.img" "$img/disk1.img" "$w"
+unset YARA_RULES_PATH CSAM_WEBHOOK_URL || true
 before=$(cat "$w"/disk*.img | sha256sum)
 loop "$w/disk0.img"; a=$l
 # This disk has 1 MiB of something else in front.
@@ -49,6 +50,26 @@ if touch /mnt/aix-vg1/hd1/new 2>/dev/null; then fail "write succeeded"; fi
 "$bin" --easy --report-dir "$w/r2" >"$w/out" 2>&1 || fail "second run"
 [ "$(grep -c '^aromnt:' /proc/mounts)" = 1 ] || fail "mounted twice"
 grep -q "already mounted on /mnt/aix-vg1" "$w/out" || fail "second run did not notice the mount"
+
+# Images of the AIX disks, and only those.
+"$bin" --easy --image "$w/i" --report-dir "$w/r5" >"$w/out" 2>&1 || fail "imaging"
+cmp "$a" "$w/i/${a#/dev/}.img" || fail "image 1 differs"
+cmp "$b" "$w/i/${b#/dev/}.img" || fail "image 2 differs"
+(cd "$w/i" && sha256sum -c ./*.sha256 >/dev/null) || fail "image checksums"
+sum=$(sha256sum <"$a" | cut -d' ' -f1)
+[ "$(grep -c "SHA-256 of .*$sum" "$w/i/${a#/dev/}.img.info.txt")" = 3 ] || fail "hashes before, of and after"
+grep -q "block device: ${a#/dev/} (7:" "$w/i/${a#/dev/}.img.info.txt" || fail "image not attributed"
+# The findings name the place, and not the value.
+grep -q "A1 - Social.*hd1.*live.*/hello.*$a" "$w/r5/pii/findings.tsv" || fail "live PII"
+grep -q "D1 - Username.*hd2.*deleted.*18_single" "$w/r5/pii/findings.tsv" || fail "deleted PII"
+if grep -rqE "219-09|Example-Only" "$w/r5"; then fail "the report shows a value"; fi
+# The archive opens with ordinary tools and is complete.
+mkdir "$w/x"; tar -xJf "$w/i/r5.tar.xz" -C "$w/x" || fail "archive"
+(cd "$w/x/r5" && sha256sum -c MANIFEST.sha256 >/dev/null) || fail "archive contents"
+cmp "$a" "$w/x/r5/images/${a#/dev/}.img" || fail "image in the archive"
+grep -q "| images/${a#/dev/}.img | $a |.*$sum | yes" "$w/x/r5/AGENTS.md" || fail "AGENTS.md"
+if "$bin" --easy --image "$w/i" --report-dir "$w/r6" >"$w/out" 2>&1; then fail "overwrote images"; fi
+grep -q "not overwriting" "$w/out" || fail "wrong reason"
 
 umount /mnt/aix-vg1
 # Named images instead of discovery; must not reuse a directory with files in it.
