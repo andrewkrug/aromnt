@@ -6,6 +6,7 @@
 
 use crate::deleted::Data;
 use crate::fs::{FileMap, Fs, Src, ROOT_INO, S_IFMT, S_IFREG};
+use crate::raw;
 use crate::volumes::{Set, Volume};
 use anyhow::{bail, Context, Result};
 use regex::bytes::{Regex, RegexBuilder};
@@ -38,8 +39,6 @@ pub const MALWARE: &str = "Malware / Virus Signatures";
 pub const YARA: &str = "YARA Rule Matches";
 /// Start of the labels of what TruffleHog finds; its name for the kind follows.
 const TRUFFLEHOG: &str = "TruffleHog: ";
-/// Shown as the path of something found in a volume without a filesystem.
-const WHOLE: &[u8] = b"(the volume itself)";
 
 #[derive(Clone, Copy, PartialEq)]
 enum On {
@@ -346,7 +345,17 @@ pub fn rules() -> Vec<Rule> {
 
 impl Rule {
     pub fn count(&self, t: &[u8]) -> u64 {
-        self.re.find_iter(t).filter(|m| self.check.is_none_or(|c| c(t, m.start(), m.end()))).count() as u64
+        self.find(t).count() as u64
+    }
+
+    /// Start and end of each match.
+    pub fn find<'a>(&'a self, t: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let all = self.re.find_iter(t).map(|m| (m.start(), m.end()));
+        all.filter(move |m| self.check.is_none_or(|c| c(t, m.0, m.1)))
+    }
+
+    pub fn reads_contents(&self) -> bool {
+        self.on != On::Name
     }
 }
 
@@ -364,9 +373,9 @@ pub struct Target<'a> {
 pub struct Finding {
     pub label: String,
     pub category: &'static str,
-    /// text, name, ocr, clamav, yara or trufflehog
+    /// text, name, ocr, clamav, yara, trufflehog or raw
     pub method: &'static str,
-    /// Signature or rule that matched, for malware; where in the file, for credentials.
+    /// Signature or rule that matched, for malware; where in the file or volume, for others.
     pub detail: String,
     pub matches: u64,
     pub group: String,
@@ -394,6 +403,22 @@ pub struct Outcome {
     pub notes: Vec<String>,
 }
 
+impl Outcome {
+    pub fn sort(&mut self) {
+        self.findings.sort_by(|a, b| {
+            (&a.group, &a.volume, a.deleted, &a.path, &a.label)
+                .cmp(&(&b.group, &b.volume, b.deleted, &b.path, &b.label))
+        });
+    }
+
+    /// Add what was found outside files.
+    pub fn add_raw(&mut self, r: &raw::Outcome) {
+        self.findings.extend(r.findings.iter().cloned());
+        self.notes.extend(r.notes.iter().cloned());
+        self.sort();
+    }
+}
+
 pub struct Config {
     pub jobs: usize,
     /// For pages of PDFs; emptied again.
@@ -417,9 +442,13 @@ impl Config {
             yara_rules: var("YARA_RULES_PATH").map(Into::into),
             trufflehog: match var("TRUFFLEHOG_PATH") {
                 Some(p) => p.into(),
-                // On RHEL, sudo leaves /usr/local/bin out of PATH.
-                None if !have("trufflehog") => "/usr/local/bin/trufflehog".into(),
-                None => "trufflehog".into(),
+                None if have("trufflehog") => "trufflehog".into(),
+                // On RHEL, sudo leaves these out of PATH.
+                None => ["/usr/local/bin", "/var/lib/snapd/snap/bin", "/snap/bin"]
+                    .map(|d| Path::new(d).join("trufflehog"))
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    .unwrap_or("trufflehog".into()),
             },
             hash_url: var("CSAM_WEBHOOK_URL"),
             hash_header: var("CSAM_WEBHOOK_AUTH_HEADER"),
@@ -658,17 +687,6 @@ pub fn scan(targets: &[Target], cfg: &Config) -> Outcome {
         }
         (true, true) => format!("OCR of pictures and PDFs: run; {ocr_failed} files failed"),
     });
-    // Paging space and dumps hold pieces of memory; free space holds old files.
-    let raw: Vec<String> = targets
-        .iter()
-        .flat_map(|t| {
-            t.set.volumes.iter().filter(|v| fs_of(v).is_none()).map(|v| format!("{}/{}", t.name, v.name))
-        })
-        .collect();
-    out.notes.push(format!(
-        "patterns in volumes without a filesystem, and free space inside filesystems: NOT SEARCHED ({})",
-        if raw.is_empty() { "no such volumes".into() } else { raw.join(", ") }
-    ));
     malware(targets, cfg, &mut out);
     yara(targets, cfg, &mut out);
     trufflehog(targets, cfg, &mut out);
@@ -677,10 +695,7 @@ pub fn scan(targets: &[Target], cfg: &Config) -> Outcome {
         (_, false) => "CSAM hash matching: NOT RUN (curl not found, or nothing mounted)".into(),
         _ => format!("CSAM hash matching: run; {hash_failed} files could not be checked"),
     });
-    out.findings.sort_by(|a, b| {
-        (&a.group, &a.volume, a.deleted, &a.path, &a.label)
-            .cmp(&(&b.group, &b.volume, b.deleted, &b.path, &b.label))
-    });
+    out.sort();
     out
 }
 
@@ -807,7 +822,7 @@ fn trace(t: &Target, path: &[u8], label: &str, method: &'static str, detail: Str
             matches: 1,
             group: t.name.clone(),
             volume: v.name.clone(),
-            path: WHOLE.to_vec(),
+            path: raw::WHOLE.into(),
             ino: 0,
             deleted: false,
             reused: false,
@@ -956,7 +971,10 @@ fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
     let help =
         run(Command::new(&cfg.trufflehog).args(["filesystem", "--help"]), b"", Some(Duration::from_secs(60)));
     let no_ignore = help.is_ok_and(|(_, h)| h.windows(13).any(|w| w == b"no-ignore-tag"));
-    let (mut lost, mut trouble, mut raw) = (0, false, 0);
+    // A snap sees only parts of this system.
+    let snap = cfg.trufflehog.components().any(|c| c.as_os_str() == "snap");
+    let nothing = Regex::new(r#""msg":"finished scanning".*"bytes":0\b"#).expect("log");
+    let (mut lost, mut trouble, mut blind, mut raw) = (0, false, false, 0);
     for t in targets {
         let Some(mount) = &t.mount else { continue };
         eprintln!("running TruffleHog on {}", t.name);
@@ -970,7 +988,9 @@ fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
             raw += 1;
         }
         // It unpacks archives into temporary files, which must not stay behind.
-        c.env("TMPDIR", &cfg.tmp);
+        if !snap {
+            c.env("TMPDIR", &cfg.tmp);
+        }
         let log = cfg.tmp.join("trufflehog.log");
         let started = std::fs::create_dir_all(&cfg.tmp)
             .and_then(|_| std::fs::File::create(&log))
@@ -982,6 +1002,7 @@ fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
         };
         // Failures inside a scan show only in its log.
         let log = std::fs::read(&log).unwrap_or_default();
+        blind |= nothing.is_match(&log);
         trouble |= code != Some(0) || log.windows(15).any(|w| w == br#""level":"error""#);
         // (file, kind) -> (matches, first line)
         let mut found: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
@@ -1005,10 +1026,18 @@ fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
             }
         }
     }
-    let mut n =
-        format!("{what}: run on files and {raw} volumes without a filesystem; credentials NOT tested");
+    let mut n = format!(
+        "{what}: run ({}) on files and {raw} volumes without a filesystem; credentials NOT tested",
+        cfg.trufflehog.display()
+    );
+    if blind {
+        n = format!("{what}: FAILED: {} could not read the files", cfg.trufflehog.display());
+    }
     if trouble {
         n += "; it reported errors, so it may be INCOMPLETE";
+    }
+    if snap && (blind || trouble) {
+        n += "; snaps can read /mnt only after `snap connect trufflehog:removable-media`";
     }
     if lost > 0 {
         n += &format!("; {lost} matches could not be traced to a file");

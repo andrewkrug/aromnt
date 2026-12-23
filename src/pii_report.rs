@@ -32,6 +32,9 @@ fn risk(files: usize) -> &'static str {
 }
 
 fn state(f: &Finding) -> &'static str {
+    if f.path.starts_with(b"(") {
+        return "raw"; // not a file: its paths start with / and deleted ones with a number
+    }
     match (f.deleted, f.reused) {
         (false, _) => "live",
         (true, false) => "deleted",

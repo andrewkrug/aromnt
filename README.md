@@ -20,8 +20,9 @@ built, run `gh attestation verify FILE --repo andrewkrug/aromnt`. The RPMs are n
 
 ## Easy mode
 
-    sudo aromnt --easy                          # every attached disk
-    sudo aromnt --easy disk0.img disk1.img      # or just these disks or images
+    sudo aromnt --easy                                    # every attached disk
+    sudo aromnt --easy disk0.img disk1.img                # or just these disks or images
+    sudo aromnt --easy --output /evidence/case1           # results here, not in /mnt/forensic_data
 
 This checks every attached disk and, for those with AIX data on them, does the steps below.
 If a disk does not start with an AIX label, all of it is searched for one, or for JFS/JFS2
@@ -30,19 +31,30 @@ the second line, to avoid searching others.
 
 1. sets them read-only in the kernel (as `blockdev --setro`; it lasts until reboot or detach),
 2. writes a report, and a list of deleted files for each filesystem, to
-   `./aromnt-report-TIME/` (`--report-dir DIR` to choose),
+   `aromnt-report-TIME/` in the output directory: `/mnt/forensic_data`, or `--output DIR`,
 3. leaves each volume group mounted read-only in the background, with deleted files under
    `_deleted/`: `/mnt/aix-rootvg`, `/mnt/aix-vg1` and so on. AIX does not store VG names on
    the disk; the report shows which disks each one is.
 
 4. searches the files for personal data, secrets and malware (`--no-pii` to leave out),
 5. looks for signs of intrusion and tampering, and makes a timeline (`--no-hunt` to leave out),
-6. with `--image DIR`, copies each disk to a raw image,
-7. packs all of it in one archive (`--no-package` to leave out).
+6. does both also for volumes without a filesystem, such as paging space and dumps, and for free
+   space. That reads all of it (`--no-raw` to leave out),
+7. with `--image DIR`, copies each disk to a raw image,
+8. packs all of it in one archive (`--no-package` to leave out).
 
 Disks that this system is using, or that hold nothing from AIX, are listed and not changed.
 Every inode is read, so large disks take a while. Only root can see the mounts. They do not
-come back after a reboot; run it again. To unmount: `umount /mnt/aix-*`.
+come back after a reboot; run it again.
+
+Browse the files as root in `/mnt/aix-rootvg/hd4` (AIX `/`), `hd2` (`/usr`), `hd9var` (`/var`), `hd1`
+(`/home`) and so on. `_raw/` beside them has the same volumes as single `.img` files, for tools that
+need an image; there is no need to mount those.
+
+    sudo aromnt unmount                         # everything aromnt has mounted
+    sudo aromnt unmount aix-vg1                 # or only this
+
+If something is in use, it says by what. Disks stay read-only.
 
 A kernel read-only flag is not a write blocker: use one if you have it. The report contains
 names and IDs from the disks, so treat it as evidence.
@@ -78,8 +90,13 @@ one names the volume and the disks that hold that file's data, with block device
 Values are never written, only file names, kinds and counts.
 
 The patterns are broad, so expect false positives. Card and routing numbers must have a valid check
-digit, and SSNs a valid range. The patterns do not search binary and larger files, volumes without a
-filesystem (paging space, dumps) or free space.
+digit, and SSNs a valid range. Binary files, files over
+50 MiB and the unused end of a live file's last block are not searched for them.
+
+Paging space, dumps and free space are searched wherever they hold readable text. Findings there have
+the state `raw`, and `raw_matches.tsv` gives byte offsets in the volume (up to 1000 for each kind).
+Look at one with `dd if=/mnt/aix-rootvg/_raw/hd6.img bs=1 skip=OFFSET count=200 | strings`. Free
+space includes deleted files, so those can be listed twice.
 
 These run too if they are there; the report says what did not run:
 
@@ -87,7 +104,7 @@ These run too if they are there; the report says what did not run:
 |---|---|
 | OCR of pictures and PDFs | `tesseract`, and `pdftoppm` for PDFs |
 | Malware | `clamscan` with current signatures, or `MALWARE_SCANNER=clamdscan` |
-| Credentials | `trufflehog` in `PATH` or `/usr/local/bin`, or `TRUFFLEHOG_PATH=` its location |
+| Credentials | `trufflehog` in `PATH`, `/usr/local/bin` or as a snap, or `TRUFFLEHOG_PATH=` its location |
 | YARA | `yara`, and `YARA_RULES_PATH=` a rule file or directory |
 | CSAM hash matching | `curl`, and `CSAM_WEBHOOK_URL=` a service you are authorised to use, with `CSAM_WEBHOOK_AUTH_HEADER=`. **This sends pictures and PDFs from the evidence to it.** It must answer `{"match": true}` or `false`. Matches go to a restricted log only, and no archive is made. |
 
@@ -101,9 +118,13 @@ filesystem such as paging space and dumps. Its findings are in the same report, 
 credential** against the live service: that would be a login with someone else's key, and could warn
 an intruder.
 
+The snap is sandboxed and should need `sudo snap connect trufflehog:removable-media` before it can
+read `/mnt`. The report says so if it could not read the files. TruffleHog's own release has no such
+limit.
+
 ### Images
 
-    sudo aromnt --easy --image /evidence/case1              # with disk names as well, if you like
+    sudo aromnt --easy --output /evidence/case1 --image /evidence/case1     # with disk names as well, if you like
 
 This also copies each AIX disk to `/evidence/case1/NAME.img`: all of it, byte for byte, as `dd`
 would. The SHA-256 of the disk is taken before and again after, and the image is read back to
@@ -132,7 +153,7 @@ it leaves the machine, for example with `gpg -c`.
 ## SAN LUNs
 
     lsblk -o NAME,SIZE,TYPE,VENDOR,MODEL,WWN                   # which ones are they?
-    sudo aromnt --easy /dev/mapper/LUN1 /dev/mapper/LUN2
+    sudo aromnt --easy /dev/mapper/LUN1 /dev/mapper/LUN2 --output /evidence/case1
 
 Give every LUN of a volume group in one command. Under multipath, use the multipath device,
 not its `sdX` paths. An AIX disk does not have to begin at the start of its LUN: the device is
@@ -196,7 +217,7 @@ Linux cannot mount AIX filesystems itself, so `mount -o loop` fails on all of th
 them, always read-only.
 
     # Images of whole disks: give all disks of a volume group
-    aromnt --easy /evidence/case1/disk1.img /evidence/case1/disk2.img
+    aromnt --easy /evidence/case1/disk1.img /evidence/case1/disk2.img --output /evidence/case1
 
     # One volume, saved or straight from _raw
     mkdir -p /mnt/var

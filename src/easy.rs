@@ -11,6 +11,7 @@ use aromnt::lvm::hex;
 use aromnt::package::{self, Item};
 use aromnt::pii::{self, Target};
 use aromnt::pii_report::{self, About, Ids};
+use aromnt::raw;
 use aromnt::volumes::{Content, Options, Set, Source};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -39,10 +40,12 @@ impl Write for Report {
 }
 
 pub struct Choices {
-    pub report: Option<PathBuf>,
+    /// Each run makes its own directory in here.
+    pub output: PathBuf,
     pub images: Option<PathBuf>,
     pub pii: bool,
     pub hunt: bool,
+    pub raw: bool,
     pub package: bool,
 }
 
@@ -59,7 +62,12 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     ensure!(unsafe { libc::geteuid() } == 0, "--easy must be run as root");
     load_fuse()?;
     let now = utc_now();
-    let dir = want.report.unwrap_or_else(|| format!("aromnt-report-{now}").into());
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&want.output)
+        .with_context(|| format!("creating the output directory {}", want.output.display()))?;
+    let dir = want.output.join(format!("aromnt-report-{now}"));
     DirBuilder::new()
         .mode(0o700)
         .create(&dir)
@@ -114,9 +122,19 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     for m in kept.iter().filter_map(|k| k.at.as_ref()) {
         writeln!(out, "{}", m.display())?;
     }
+    writeln!(out, "\nBROWSE THE FILES")?;
+    for (k, at) in kept.iter().filter_map(|k| Some((k, k.at.as_ref()?))) {
+        for v in k.set.volumes.iter().filter(|v| matches!(v.fs, Some(Ok(_)))) {
+            writeln!(out, "{}", at.join(&v.name).display())?;
+        }
+    }
     writeln!(out, "\nReport and deleted-file lists: {}", dir.display())?;
     if kept.iter().any(|k| k.at.is_some()) {
-        writeln!(out, "Unmount with: umount {ROOT}/aix-*")?;
+        writeln!(
+            out,
+            "_raw in each mount has the same volumes as single files, for tools that need an image"
+        )?;
+        writeln!(out, "Unmount with: aromnt unmount")?;
         eprintln!("the mounts can be used while the rest runs");
     }
 
@@ -124,11 +142,21 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
         .iter()
         .map(|k| Target { name: k.name.clone(), vgid: k.id.clone(), set: &k.set, mount: k.at.clone() })
         .collect();
+    let cfg = pii::Config::from_env(dir.join("pii/tmp"));
+    let raw = if want.raw && (want.pii || want.hunt) {
+        raw::scan(&targets, cfg.jobs, want.pii, want.hunt)
+    } else {
+        raw::Outcome {
+            notes: vec!["volumes without a filesystem, and free space: NOT SEARCHED (--no-raw)".into()],
+            ..Default::default()
+        }
+    };
     writeln!(out, "\nSIGNS OF INTRUSION, TAMPERING OR COVER-UP")?;
     if want.hunt {
         let p = dir.join("signs");
         fs::create_dir(&p)?;
-        let found = hunt::hunt(&targets);
+        let mut found = hunt::hunt(&targets);
+        found.add_raw(&raw);
         hunt::write(&p, &found, &targets, &ids, &now)?;
         hunt::summary(&found, &mut out)?;
         writeln!(out, "Details and timeline: {}", p.display())?;
@@ -139,10 +167,14 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     if want.pii {
         let p = dir.join("pii");
         fs::create_dir(&p)?;
-        let found = pii::scan(&targets, &pii::Config::from_env(p.join("tmp")));
+        let mut found = pii::scan(&targets, &cfg);
+        found.add_raw(&raw);
         let _ = fs::remove_dir_all(p.join("tmp"));
         let about = About { ids: &ids, targets: &targets, time: &now };
         pii_report::write(&p, &found, &about)?;
+        let mut f = std::io::BufWriter::new(File::create(p.join("raw_matches.tsv"))?);
+        raw::write_places(&raw, &ids, &mut f)?;
+        f.flush()?;
         writeln!(out, "\nPERSONAL DATA, SECRETS AND MALWARE")?;
         pii_report::summary(&found, &about, &mut out)?;
         writeln!(out, "Details: {}", p.display())?;
@@ -444,10 +476,11 @@ fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Kep
     }
 
     if existing.is_some() {
-        fs::metadata(&at).with_context(|| format!("{0} is a dead mount; run `umount {0}`", at.display()))?;
+        fs::metadata(&at)
+            .with_context(|| format!("{0} is a dead mount; run `aromnt unmount {0}`", at.display()))?;
         writeln!(
             out,
-            "already mounted on {0}; after adding disks, umount it and run this again",
+            "already mounted on {0}; after adding disks, run `aromnt unmount {0}` and run this again",
             at.display()
         )?;
         return Ok(keep(set, Some(at)));

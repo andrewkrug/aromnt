@@ -30,6 +30,7 @@ here, the rules, and what to look for. Case-specific tables are at the end.
 | `report/<group>/deleted-<volume>.txt` | Deleted files whose inodes survive |
 | `report/pii/findings.tsv` | One row per file and type of data found, with volume, disk, WWN and LUN |
 | `report/pii/pii_report.txt`, `.html` | The same for reading, with what was not checked |
+| `report/pii/raw_matches.tsv` | Byte offsets of matches outside files, in `_raw/<volume>.img`; up to 1000 per type and volume |
 | `report/signs/signs.txt`, `.tsv` | Signs of intrusion, tampering or cover-up, by severity, with location |
 | `report/signs/timeline.body` | Times of every file, live and deleted, for `mactime -b` (The Sleuth Kit) |
 | `images/*.img` | Raw images of whole disks, if they were taken |
@@ -43,7 +44,7 @@ here, the rules, and what to look for. Case-specific tables are at the end.
 3. Mount the images on Linux with aromnt (https://github.com/andrewkrug/aromnt). Give all the
    images of a volume group in one command:
 
-       sudo aromnt --easy images/*.img --no-package --report-dir /tmp/new-report
+       sudo aromnt --easy images/*.img --no-package --output /tmp/new
 
    A single volume image, such as one saved from `_raw`, mounts the same way.
    Files are then in `/mnt/aix-*/<volume>/`, deleted ones in `/mnt/aix-*/_deleted/<volume>/`.
@@ -55,8 +56,10 @@ AIX volumes are mounted by logical volume name: usually `hd4` is `/`, `hd2` `/us
 The files in `/mnt/aix-*/_raw/` were not on the AIX system: aromnt shows every logical volume
 there as a raw image, including those with no filesystem. `hd5` is the boot image, `hd6`
 paging space, `hd8` the JFS2 log, `lg_dumplv` or `sysdumpnull` the system dump device. `hd6` and
-dumps can hold passwords, keys and personal data that were in memory, and the PII scan does not
-cover them: run `strings` and a carver on them.
+dumps can hold passwords, keys and personal data that were in memory. Findings there and in free
+space have state `raw` and a byte offset, not a file. Look at one with
+`dd if=/mnt/aix-X/_raw/VOLUME.img bs=1 skip=OFFSET count=200 | strings`, and run a carver for
+pictures and documents.
 
 A link such as `/var/adm/x` points at *your* machine when followed from a mount: resolve
 links inside the evidence yourself.

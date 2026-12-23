@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 (2026-12-23)
+
+- **Changed:** `--easy` puts all results in `/mnt/forensic_data`, or `--output DIR`. This replaces
+  `--report-dir`
+- `--easy` also searches paging space, dumps and free space for personal data, secrets and
+  suspicious commands, with byte offsets in `raw_matches.tsv`. `--no-raw` leaves it out
+- `aromnt unmount` releases all mounts, or those named, and says what is using one
+- The report lists the directories to browse
+- TruffleHog is also found as a snap, and the report says if it could not read the files
+
 ## 0.6.0 (2026-12-23)
 
 - `--easy` searches for credentials with TruffleHog if it is installed, also in binaries, archives and

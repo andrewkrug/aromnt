@@ -12,4 +12,5 @@ pub mod lvm;
 pub mod package;
 pub mod pii;
 pub mod pii_report;
+pub mod raw;
 pub mod volumes;

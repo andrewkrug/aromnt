@@ -326,7 +326,7 @@ fn images_are_exact_and_record_unreadable_areas() {
 
 #[test]
 fn personal_data_is_found_and_attributed() {
-    use aromnt::{package, pii, pii_report};
+    use aromnt::{package, pii, pii_report, raw};
     let (t, p) = Tmp::new("pii", &sample_vg_with_pii());
     let mut set = Set::open(&p, &Options::default()).unwrap();
     set.find_deleted();
@@ -340,7 +340,7 @@ fn personal_data_is_found_and_attributed() {
         hash_url: None,
         hash_header: None,
     };
-    let o = pii::scan(&targets, &cfg);
+    let mut o = pii::scan(&targets, &cfg);
     let of = |path: &[u8]| -> Vec<&pii::Finding> { o.findings.iter().filter(|f| f.path == path).collect() };
     let live = of(b"/hello");
     let kinds = |f: &[&pii::Finding]| f.iter().map(|f| f.label[..3].to_string()).collect::<Vec<_>>();
@@ -352,6 +352,20 @@ fn personal_data_is_found_and_attributed() {
     assert_eq!(kinds(&gone), ["D1 ", "E2 "]);
     assert!(gone.iter().all(|f| f.volume == "hd2" && f.deleted && f.disks.iter().eq([&p[0], &p[1]])));
     assert_eq!(o.findings.len(), 4);
+
+    // Outside files: hd3 has no filesystem, and hd2's deleted file is in free space.
+    let r = raw::scan(&targets, 3, true, true);
+    let at = |v: &str, l: &str| r.findings.iter().find(|f| f.volume == v && f.label.starts_with(l));
+    let f = at("hd3", "A1").unwrap();
+    assert!(f.path == raw::WHOLE.as_bytes() && f.matches == 1 && f.disks.iter().eq([&p[0]]), "{f:?}");
+    let m = r.places.iter().find(|m| m.volume == "hd3" && m.label.starts_with("A1")).unwrap();
+    let hd3 = &set.get("hd3").unwrap().dev;
+    assert!(hd3.read_vec(m.offset, m.len as usize).unwrap().ends_with(b"219-09-9999"));
+    assert_eq!(at("hd2", "D1").unwrap().path, raw::FREE.as_bytes());
+    // hello is live, so it is not free space.
+    assert!(at("hd1", "A1").is_none() && at("hd1", "C1i").is_none());
+    assert!(r.signs.iter().any(|s| s.volume == "hd3" && s.detail.starts_with("clears or removes logs")));
+    o.add_raw(&r);
 
     let ids = [(p[0].clone(), aromnt::diskid::DiskId { wwn: vec!["naa.123".into()], ..Default::default() })];
     let about = pii_report::About { ids: &ids.into(), targets: &targets, time: "now" };

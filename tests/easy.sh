@@ -3,11 +3,12 @@
 # mounts in /mnt:   tests/easy.sh /path/to/aromnt /dir/with/disk0.img+disk1.img
 set -eu
 bin=$1 img=$2
-w=$(mktemp -d) loops=
+w=$(mktemp -d) loops='' made=''
 fail() { echo "FAIL: $*"; cat "$w/out" 2>/dev/null; exit 1; }
 cleanup() {
   for m in /mnt/aix-vg1 /mnt/aix-vg2 "$w/live"; do umount "$m" 2>/dev/null || true; done
   for l in $loops; do losetup -d "$l"; done
+  [ -z "$made" ] || rm -rf "$made"
   rm -rf "$w"
 }
 trap cleanup EXIT
@@ -46,7 +47,8 @@ mkdir "$w/live"; mount "$c" "$w/live"
 # A disk with nothing from AIX on it.
 truncate -s 64M "$w/other.img"; loop "$w/other.img"; d=$l
 
-"$bin" --easy --report-dir "$w/r1" >"$w/out" 2>&1 || fail "exit status"
+"$bin" --easy --output "$w/o1" >"$w/out" 2>&1 || fail "exit status"
+mv "$w/o1"/aromnt-report-*/ "$w/r1"
 ro "$a" 1 "AIX disk 1 is writable"
 ro "$b" 1 "AIX disk 2 is writable"
 ro "$c" 0 "a disk in use was changed"
@@ -61,12 +63,23 @@ grep -q single "$w/r1/aix-vg1/deleted-hd2.txt" || fail "deleted list"
 if touch /mnt/aix-vg1/hd1/new 2>/dev/null; then fail "write succeeded"; fi
 
 # Again: keeps the mount, makes a new report.
-"$bin" --easy --report-dir "$w/r2" >"$w/out" 2>&1 || fail "second run"
+# With a TruffleHog that is not allowed to see the files, as a snap can be.
+mkdir "$w/snap"
+cat >"$w/snap/trufflehog" <<'EOF'
+#!/bin/sh
+echo '{"level":"info-0","msg":"finished scanning","chunks":0,"bytes":0,"verified_secrets":0}' >&2
+EOF
+chmod +x "$w/snap/trufflehog"
+TRUFFLEHOG_PATH="$w/snap/trufflehog" "$bin" --easy --output "$w/o2" >"$w/out" 2>&1 || fail "second run"
+mv "$w/o2"/aromnt-report-*/ "$w/r2"
 [ "$(grep -c '^aromnt:' /proc/mounts)" = 1 ] || fail "mounted twice"
 grep -q "already mounted on /mnt/aix-vg1" "$w/out" || fail "second run did not notice the mount"
 
+grep -q "TruffleHog.*FAILED.*could not read.*snap connect" "$w/r2/report.txt" || fail "blind TruffleHog not noticed"
+
 # Images of the AIX disks, and only those.
-"$bin" --easy --image "$w/i" --report-dir "$w/r5" >"$w/out" 2>&1 || fail "imaging"
+"$bin" --easy --image "$w/i" --output "$w/o5" >"$w/out" 2>&1 || fail "imaging"
+mv "$w/o5"/aromnt-report-*/ "$w/r5"
 cmp "$a" "$w/i/${a#/dev/}.img" || fail "image 1 differs"
 cmp "$b" "$w/i/${b#/dev/}.img" || fail "image 2 differs"
 (cd "$w/i" && sha256sum -c ./*.sha256 >/dev/null) || fail "image checksums"
@@ -79,23 +92,43 @@ grep -q "^SIGNS OF" "$w/r5/signs/signs.txt" "$w/r5/report.txt" || fail "signs"
 grep -q "A1 - Social.*hd1.*live.*/hello.*$a" "$w/r5/pii/findings.tsv" || fail "live PII"
 grep -q "D1 - Username.*hd2.*deleted.*18_single" "$w/r5/pii/findings.tsv" || fail "deleted PII"
 grep -q "TruffleHog: Postgres.*hd3.*(the volume itself).*$a" "$w/r5/pii/findings.tsv" || fail "TruffleHog"
-grep -q "TruffleHog credential scan: run on files and 1 volumes.*NOT tested$" "$w/r5/report.txt" || fail "TruffleHog note"
+grep -q "TruffleHog credential scan: run (.*trufflehog) on files and 1 volumes.*NOT tested$" "$w/r5/report.txt" || fail "TruffleHog note"
 [ ! -e "$w/r5/pii/tmp" ] || fail "temporary files left"
+grep -q "A1 - Social.*raw.*hd3.*raw.*(the volume itself).*$a" "$w/r5/pii/findings.tsv" || fail "raw volume"
+grep -q "D1 - Username.*raw.*hd2.*(free space)" "$w/r5/pii/findings.tsv" || fail "free space"
+grep -q "clears or removes logs (byte" "$w/r5/signs/signs.txt" || fail "command in raw data"
+off=$(sed -n 's/^A1 - .*hd3[^0-9]*\([0-9]*\).*/\1/p' "$w/r5/pii/raw_matches.tsv")
+dd if=/mnt/aix-vg1/_raw/hd3.img bs=1 skip="$off" count=20 2>/dev/null | grep -q 219-09 || fail "offset"
+grep -q "^/mnt/aix-vg1/hd1$" "$w/r5/report.txt" || fail "browse list"
 if grep -rqE "219-09|Example-Only" "$w/r5"; then fail "the report shows a value"; fi
 # The archive opens with ordinary tools and is complete.
-mkdir "$w/x"; tar -xJf "$w/i/r5.tar.xz" -C "$w/x" || fail "archive"
+mkdir "$w/x"; tar -xJf "$w"/i/aromnt-report-*.tar.xz -C "$w/x" || fail "archive"
+mv "$w"/x/aromnt-report-* "$w/x/r5"
 (cd "$w/x/r5" && sha256sum -c MANIFEST.sha256 >/dev/null) || fail "archive contents"
 cmp "$a" "$w/x/r5/images/${a#/dev/}.img" || fail "image in the archive"
 grep -q "| images/${a#/dev/}.img | $a |.*$sum | yes" "$w/x/r5/AGENTS.md" || fail "AGENTS.md"
-if "$bin" --easy --image "$w/i" --report-dir "$w/r6" >"$w/out" 2>&1; then fail "overwrote images"; fi
+if "$bin" --easy --image "$w/i" --output "$w/o6" >"$w/out" 2>&1; then fail "overwrote images"; fi
 grep -q "not overwriting" "$w/out" || fail "wrong reason"
 
-umount /mnt/aix-vg1
+# Only our mounts, and an account of what is in the way.
+if "$bin" unmount "$w/live" >"$w/out" 2>&1; then fail "unmounted something else"; fi
+(cd /mnt/aix-vg1/hd1 && exec sleep 30) & s=$!
+sleep 1
+if "$bin" unmount >"$w/out" 2>&1; then fail "unmounted while in use"; fi
+grep -q "in use by sleep (process $s)" "$w/out" || fail "user not named"
+kill $s; wait $s 2>/dev/null || true
+"$bin" unmount aix-vg1 >"$w/out" 2>&1 || fail "unmount"
+if grep -q "^aromnt" /proc/mounts || [ -e /mnt/aix-vg1 ]; then fail "mount left behind"; fi
+grep -q " $w/live " /proc/mounts || fail "unmounted another filesystem"
 # Named images instead of discovery; must not reuse a directory with files in it.
-touch /mnt/aix-vg1/keep
-"$bin" --easy "$w/disk0.img" "$w/disk1.img" --report-dir "$w/r3" >"$w/out" 2>&1 || fail "images"
+mkdir /mnt/aix-vg1; touch /mnt/aix-vg1/keep
+# Without --output, results go to the default directory. Never touch one that was there before.
+if [ -e /mnt/forensic_data ]; then set -- --output "$w/o3"; else made=/mnt/forensic_data; set --; fi
+"$bin" --easy "$w/disk0.img" "$w/disk1.img" "$@" >"$w/out" 2>&1 || fail "images"
+ls "${made:-$w/o3}"/aromnt-report-*/report.txt >/dev/null || fail "default output directory"
 [ -e /mnt/aix-vg2/hd1/hello ] && [ -e /mnt/aix-vg1/keep ] || fail "mounted over existing files"
-umount /mnt/aix-vg2; rm /mnt/aix-vg1/keep; rmdir /mnt/aix-vg1 /mnt/aix-vg2
-if "$bin" --easy "$w/other.img" --report-dir "$w/r4" >"$w/out" 2>&1; then fail "accepted a non-AIX disk"; fi
+"$bin" umount >"$w/out" 2>&1 || fail "unmount all"
+rm /mnt/aix-vg1/keep; rmdir /mnt/aix-vg1
+if "$bin" --easy "$w/other.img" --output "$w/o4" >"$w/out" 2>&1; then fail "accepted a non-AIX disk"; fi
 [ "$(cat "$w"/disk*.img | sha256sum)" = "$before" ] || fail "evidence changed"
 echo "PASS: easy mode, $(uname -m), $(sed -n 's/^PRETTY_NAME=//p' /etc/os-release)"

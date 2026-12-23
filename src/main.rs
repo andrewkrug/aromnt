@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 mod easy;
+#[cfg(target_os = "linux")]
+mod unmount;
 
 /// Read-only access to AIX disks (LVM, JFS, JFS2) for forensic analysis.
 ///
@@ -22,9 +24,10 @@ struct Cli {
     /// /mnt/aix-*, and pack the results in one archive
     #[arg(long, value_name = "DISK", num_args = 0..)]
     easy: Option<Vec<PathBuf>>,
-    /// Where --easy writes its report; must not exist [default: ./aromnt-report-TIME]
-    #[arg(long, value_name = "DIR", requires = "easy")]
-    report_dir: Option<PathBuf>,
+    /// Where --easy puts its results [default: /mnt/forensic_data]. Made if missing. Each run
+    /// adds a directory aromnt-report-TIME and the archive of it
+    #[arg(short, long, value_name = "DIR", requires = "easy")]
+    output: Option<PathBuf>,
     /// With --easy: also copy each whole AIX disk to DIR as a raw image, like dd, with its
     /// SHA-256 before and after, and put the archive there
     #[arg(long, value_name = "DIR", requires = "easy")]
@@ -35,6 +38,9 @@ struct Cli {
     /// With --easy: do not look for signs of intrusion and tampering, or make a timeline
     #[arg(long, requires = "easy")]
     no_hunt: bool,
+    /// With --easy: do not search paging space, dumps and free space, which reads all of them
+    #[arg(long, requires = "easy")]
+    no_raw: bool,
     /// With --easy: do not make the compressed archive (.tar.xz) of the results
     #[arg(long, requires = "easy")]
     no_package: bool,
@@ -71,6 +77,9 @@ enum Cmd {
         #[arg(long)]
         deleted: bool,
     },
+    /// Unmount what --easy and mount have mounted: all of it, or only the mount points given
+    #[command(alias = "umount")]
+    Unmount { mountpoints: Vec<PathBuf> },
     /// List deleted files whose inodes survive. Recover one with `cat VOLUME:#INODE`
     Deleted {
         volume: String,
@@ -205,16 +214,17 @@ fn run() -> Result<()> {
         return easy::run(
             &disks,
             easy::Choices {
-                report: cli.report_dir,
+                output: cli.output.unwrap_or("/mnt/forensic_data".into()),
                 images: cli.image,
                 pii: !cli.no_pii,
                 hunt: !cli.no_hunt,
+                raw: !cli.no_raw,
                 package: !cli.no_package,
             },
         );
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (disks, cli.report_dir, cli.image, cli.no_pii, cli.no_hunt, cli.no_package);
+            let _ = (disks, cli.output, cli.image, cli.no_pii, cli.no_hunt, cli.no_raw, cli.no_package);
             bail!("--easy is only supported on Linux");
         }
     }
@@ -289,7 +299,9 @@ fn run() -> Result<()> {
             aromnt::fusefs::mount(set, &mountpoint, allow_other, "aromnt")?;
         }
         #[cfg(not(target_os = "linux"))]
-        Cmd::Mount { .. } => bail!("mounting is only supported on Linux"),
+        Cmd::Mount { .. } | Cmd::Unmount { .. } => bail!("mounting is only supported on Linux"),
+        #[cfg(target_os = "linux")]
+        Cmd::Unmount { mountpoints } => unmount::run(&mountpoints)?,
     }
     out.flush()?;
     Ok(())

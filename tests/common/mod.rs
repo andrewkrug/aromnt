@@ -524,7 +524,7 @@ fn overwrite(i: &mut Img, old: &[u8], text: &str) {
 
 /// Personal data in hd1:/hello, and in hd2:/single, which is deleted.
 /// Made up.
-pub const SECRET_RAW: &str = "\npostgres://alice:Example-Only-7Qzw4@db.example.com:5432/pay\n";
+pub const SECRET_RAW: &str = "\npostgres://alice:Example-Only-7Qzw4@db.example.com:5432/pay\nSSN: 219-09-9999\ncat /dev/null > /var/adm/wtmp\n";
 
 pub fn sample_vg_with_pii() -> Vec<Img> {
     let (mut a, mut b) = (jfs2(2048), jfs1(16 << 20, 1024));

@@ -46,6 +46,20 @@ pub struct Outcome {
     pub notes: Vec<String>,
 }
 
+impl Outcome {
+    fn sort(&mut self) {
+        self.signs
+            .sort_by(|a, b| (a.level, a.kind, &a.group, &a.path).cmp(&(b.level, b.kind, &b.group, &b.path)));
+    }
+
+    /// Add what was found outside files.
+    pub fn add_raw(&mut self, r: &crate::raw::Outcome) {
+        self.signs.extend(r.signs.iter().cloned());
+        self.notes.extend(r.notes.iter().cloned());
+        self.sort();
+    }
+}
+
 /// A file or directory of the system under examination.
 struct Entry<'a> {
     group: &'a str,
@@ -127,14 +141,14 @@ const TEMPORARY: [&str; 4] = ["/tmp", "/var/tmp", "/dev", "/var/spool/uucppublic
 const PROGRAMS: [&str; 6] =
     ["/usr/bin", "/usr/sbin", "/sbin", "/usr/lib/security", "/usr/lib/methods", "/usr/ccs"];
 
-struct Command {
-    what: &'static str,
-    level: Level,
-    re: Regex,
+pub(crate) struct Command {
+    pub what: &'static str,
+    pub level: Level,
+    pub re: Regex,
 }
 
 /// Commands worth a look in histories, scheduled jobs and start-up files.
-fn commands() -> Vec<Command> {
+pub(crate) fn commands() -> Vec<Command> {
     let logs = r"(wtmp|sulog|failedlogin|lastlog|_history|errlog|/audit/|syslog|cron/log|messages)";
     let list = [
         ("network shell", Level::High, r"/dev/(tcp|udp)/|\b(nc|ncat|netcat)\b.*\s-\w*[ec]\b|(perl|python[0-9.]*|ruby)\s+-e.*socket|mkfifo.*\|.*sh\b|telnet\s.*\|.*sh\b.*\|".to_string()),
@@ -158,13 +172,13 @@ fn commands() -> Vec<Command> {
         .map(|(what, level, re)| Command {
             what,
             level,
-            re: RegexBuilder::new(&re).unicode(false).build().expect(what),
+            re: RegexBuilder::new(&re).unicode(false).multi_line(true).build().expect(what),
         })
         .collect()
 }
 
 /// A command line fit to print: escaped, short, and without passwords.
-fn shown(line: &[u8]) -> String {
+pub(crate) fn shown(line: &[u8]) -> String {
     let secret = RegexBuilder::new(
         r"(pass(word|wd|phrase)?|pwd|secret|token|api_?key)(\s*[=:]\s*|\s+)\S+|://[^/@\s]+@|\s-p\S+|authorization:.*",
     )
@@ -969,7 +983,7 @@ pub fn hunt(targets: &[Target]) -> Outcome {
         over.sort();
         out.notes.extend(over.iter().map(|(k, n)| format!("  \"{k}\": {n} in all, {MAX_SAME} listed")));
     }
-    out.signs.sort_by(|a, b| (a.level, a.kind, &a.group, &a.path).cmp(&(b.level, b.kind, &b.group, &b.path)));
+    out.sort();
     out
 }
 
