@@ -1053,7 +1053,11 @@ pub fn write(dir: &Path, o: &Outcome, targets: &[Target], ids: &Ids, time: &str)
             s.volume,
             s.path,
             s.ino,
-            if s.deleted { "deleted" } else { "live" },
+            match s.path.as_str() {
+                crate::raw::WHOLE | crate::raw::FREE => "raw",
+                _ if s.deleted => "deleted",
+                _ => "live",
+            },
             join(&|d| d.path.display().to_string()),
             join(&|d| d.block_id()),
             join(&|d| d.wwns()),

@@ -9,6 +9,7 @@ use aromnt::diskid::DiskId;
 use aromnt::fusefs;
 use aromnt::hunt;
 use aromnt::image;
+use aromnt::jfs2;
 use aromnt::journal::Journal;
 use aromnt::lvm::hex;
 use aromnt::package::{self, Item};
@@ -676,6 +677,11 @@ fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Kep
     let sub = dir.join(&name);
     let keep = |set, at| Kept { name, id: id.into(), set, at };
     empty_dir(&sub)?;
+    for v in set.volumes.iter().filter(|v| matches!(v.fs, Some(Err(_))) && jfs2::probe(&*v.dev)) {
+        let p = sub.join(format!("unreadable-{}.txt", v.name));
+        fs::write(&p, jfs2::diagnose(&*v.dev))?;
+        writeln!(out, "{} is unreadable; its structures, to find out why: {}", v.name, p.display())?;
+    }
     for v in set.volumes.iter().filter(|v| !v.deleted.is_empty()) {
         let p = sub.join(format!("deleted-{}.txt", v.name));
         let mut f = std::io::BufWriter::new(File::create(&p)?);

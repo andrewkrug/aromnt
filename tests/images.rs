@@ -93,6 +93,44 @@ fn jfs2_reads_everything() {
 }
 
 #[test]
+fn jfs2_finds_where_inode_fields_are() {
+    // The number, the fileset, and all from the location of the extent on.
+    let shifted =
+        |d: usize| vec![(0, 4, 0), (4, 4, 4 + d), (8, 4, 8 + d), (12, 4, 12 + d), (16, 104, 16 + d)];
+    let layouts = [
+        shifted(4),
+        shifted(8),
+        shifted(24),
+        // Number before fileset, mode and owner first, times before size.
+        vec![
+            (8, 4, 0),
+            (4, 4, 4),
+            (52, 4, 8),
+            (40, 12, 12),
+            (56, 64, 32),
+            (24, 16, 96),
+            (16, 8, 112),
+            (0, 4, 120),
+        ],
+        // Only the number moved, to the end.
+        vec![(0, 8, 0), (12, 108, 12), (8, 4, 128)],
+    ];
+    for (n, l) in layouts.iter().enumerate() {
+        let mut i = jfs2(2048);
+        jfs2_other_layout(&mut i, l);
+        let f = Jfs2::open(mem(i)).unwrap_or_else(|e| panic!("{n}: {e:#}"));
+        println!("{n}: {:?}", f.notes());
+        check_jfs2(&f);
+    }
+    // Nothing is made up when there is no root directory to be found.
+    let mut i = jfs2(2048);
+    i.p32(32 * 4096 + 2 * 512 + 8, 9);
+    assert!(Jfs2::open(mem(Img(i.0.clone()))).is_err());
+    let d = aromnt::jfs2::diagnose(&*mem(i));
+    assert!(d.contains("0000d000 4192531f 00000010 00000010") && d.contains("possible first inodes"), "{d}");
+}
+
+#[test]
 fn jfs2_uses_secondary_superblock() {
     let mut i = jfs2(2048);
     i.0[0x8000..0x9000].fill(0);

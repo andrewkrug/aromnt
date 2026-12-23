@@ -61,6 +61,11 @@ space have state `raw` and a byte offset, not a file. Look at one with
 `dd if=/mnt/aix-X/_raw/VOLUME.img bs=1 skip=OFFSET count=200 | strings`, and run a carver for
 pictures and documents.
 
+A **suspicious command in raw data** is a line of printable text that matched a pattern in such a place, or
+in a filesystem that was UNREADABLE. It has no time or user, and is not proof that it ran: AIX's own
+scripts and manuals hold such lines. Look at the bytes around the offset, search live and deleted files for the same
+line, and look for something that agrees with it before you report it as more than a lead.
+
 A link such as `/var/adm/x` points at *your* machine when followed from a mount: resolve
 links inside the evidence yourself.
 

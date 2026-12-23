@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.1 (2026-12-23)
+
+- JFS2: where the fields of an inode are is now found out for each filesystem, by following it from the
+  inode table to the root directory and checking sizes, extents, link counts and types against
+  each other. Before, filesystems of real disks were UNREADABLE because the inode number was not where it
+  was expected. This is tested with five layouts on synthetic disks, **not yet on a real one**
+- For a JFS2 filesystem that still cannot be read, `--easy` saves its structures as `unreadable-NAME.txt` in
+  the report. They can include file names, but no file contents
+- `docs/RAW-COMMANDS.md` explains how suspicious commands are found in raw data and how to check one. In `signs.tsv`
+  they have the state `raw`, not `live`
+
 ## 0.9.0 (2026-12-23)
 
 - `--easy` can be stopped and goes on when the same command is given again: searches from where they

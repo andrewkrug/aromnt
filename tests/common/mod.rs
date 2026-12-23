@@ -89,6 +89,20 @@ pub fn inode2(
     }
 }
 
+/// Move the fields of all inodes, as (from, length, to), and give the aggregate inode fileset 1.
+pub fn jfs2_other_layout(i: &mut Img, moves: &[(usize, usize, usize)]) {
+    let table = 11 * B + 16 * 512;
+    i.p32(table + 4, 1);
+    let extents = (0..64).map(|n| if n < 32 { 32 * B + n * 512 } else { 40 * B + (n - 32) * 512 });
+    for at in extents.chain([table]).collect::<Vec<_>>() {
+        let old = i.0[at..at + 224].to_vec();
+        i.0[at..at + 224].fill(0);
+        for &(from, len, to) in moves {
+            i.put(at + to, &old[from..from + len]);
+        }
+    }
+}
+
 /// Write one directory entry using `slots` (first is the head); returns slots used.
 fn dirent(i: &mut Img, page: usize, first: usize, ino: u64, name: &[u8]) -> usize {
     let h = page + first * 32;
@@ -146,7 +160,7 @@ pub fn jfs2(blocks: usize) -> Img {
     }
 
     // Root directory: entries inline in the inode.
-    ino!(2, 0o040755, 4, 0, 0);
+    ino!(2, 0o040755, 3, 0, 0);
     let r = at(2) + 224;
     i.p64(r, 2);
     i.0[r + 16] = 0x83;

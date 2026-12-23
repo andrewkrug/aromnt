@@ -4,8 +4,9 @@ Mounts AIX disks read-only on Linux: AIX LVM, JFS2 and JFS (JFS1). It is one sta
 binary that needs only the kernel's `fuse` module, so it can be copied to any RHEL box.
 
 > **Known problem.** On the first real AIX disks it was tried on, LVM and `--image` worked, but the
-> JFS2 filesystems were reported as UNREADABLE, so only `_raw` could be used. If you see this, please
-> send the output of `scripts/jfs2-probe.sh`, which only reads. It shows file names from the root directory.
+> JFS2 filesystems were reported as UNREADABLE. Version 0.9.1 finds out the layout from each disk, which
+> has not been confirmed on a real one yet. If you still see UNREADABLE, please send the
+> `unreadable-NAME.txt` from the report. It can include file names, but no file contents.
 >
 > **Experimental.** The filesystem code has not been validated against a real AIX disk. Do not rely
 > on it as evidence until you have checked it yourself: see [docs/VALIDATION.md](docs/VALIDATION.md).
@@ -116,7 +117,8 @@ digit, and SSNs a valid range. Binary files, files over
 Paging space, dumps and free space are searched wherever they hold readable text. Findings there have
 the state `raw`, and `raw_matches.tsv` gives byte offsets in the volume (up to 1000 for each kind).
 Look at one with `dd if=/mnt/aix-rootvg/_raw/hd6.img bs=1 skip=OFFSET count=200 | strings`. Free
-space includes deleted files, so those can be listed twice.
+space includes deleted files, so those can be listed twice. How suspicious commands are found there, and
+what they do and do not prove: [docs/RAW-COMMANDS.md](docs/RAW-COMMANDS.md).
 
 These run too if they are there; the report says what did not run:
 

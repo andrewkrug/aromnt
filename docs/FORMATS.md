@@ -30,10 +30,16 @@ All integers are big-endian. Confidence: **A** documented by IBM or in IBM-autho
 | Deletion zeroes the link count but keeps size, block count and extents | B | published `fsdb` undelete sessions |
 | Freeing a directory slot overwrites only its first two bytes | B | same Xephon dump: "myfile", inode 33, still legible. Longer, multi-slot names: C |
 
-Because of the C rows, opening a filesystem checks that: the aggregate inode describes its
-own address (which also yields the block size and the bit order of extents); the inode map
-leads to inode 2 of fileset 16; that inode is a directory whose parent is itself; and its
-timestamps are plausible. Every inode read must contain its own number. A failed check is
+A real disk (2015, rootvg) had 1 at offset 8 of the inode at 0xD000, where the number 16 was expected (B).
+So the offsets of the fields before the tree root are no longer taken as given. The code tries
+bit orders, block sizes and positions until one leads from the aggregate inode table over the inode map to
+an inode 2 that is a directory and its own parent, with numbered inodes around it. The other fields are the
+places where: the mode's type agrees with the tree root; size and block count agree with the extents; the root's link
+count is 2 plus its subdirectories; and four plausible times are in a row. Owner and group are taken to follow
+the link count. What was found is in the notes if it is not the expected layout.
+
+Because of the C rows, opening a filesystem checks that the inode map leads to an
+inode 2 that is a directory whose parent is itself, and that its timestamps are plausible. Every inode read must contain its own number. A failed check is
 an error, or for timestamps a prominent note. **Not** covered by any check: the order of
 nlink/uid/gid, and which timestamp is which.
 
