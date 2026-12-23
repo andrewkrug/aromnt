@@ -13,6 +13,7 @@ pub mod lvm;
 pub mod package;
 pub mod pii;
 pub mod pii_report;
+pub mod pii_values;
 pub mod progress;
 pub mod raw;
 pub mod volumes;

@@ -37,6 +37,18 @@ struct Cli {
     /// With --easy: do not search files for personal data, secrets and malware
     #[arg(long, requires = "easy")]
     no_pii: bool,
+    /// With --easy: also write the matched values, to a file beside the report that is not in the
+    /// archive. Masked, as in ***-**-1234, unless given as --pii-values=full
+    #[arg(
+        long,
+        value_name = "HOW",
+        requires = "easy",
+        conflicts_with = "no_pii",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "masked"
+    )]
+    pii_values: Option<Values>,
     /// With --easy: do not look for signs of intrusion and tampering, or make a timeline
     #[arg(long, requires = "easy")]
     no_hunt: bool,
@@ -52,6 +64,12 @@ struct Cli {
     fresh: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Values {
+    Masked,
+    Full,
 }
 
 #[derive(Args)]
@@ -223,6 +241,10 @@ fn run() -> Result<()> {
                 output: cli.output.unwrap_or("/mnt/forensic_data".into()),
                 images: cli.image,
                 pii: !cli.no_pii,
+                values: cli.pii_values.map(|v| match v {
+                    Values::Masked => aromnt::pii_values::Show::Masked,
+                    Values::Full => aromnt::pii_values::Show::Full,
+                }),
                 hunt: !cli.no_hunt,
                 raw: !cli.no_raw,
                 package: !cli.no_package,
@@ -236,6 +258,7 @@ fn run() -> Result<()> {
                 cli.output,
                 cli.image,
                 cli.no_pii,
+                cli.pii_values,
                 cli.no_hunt,
                 cli.no_raw,
                 cli.no_package,

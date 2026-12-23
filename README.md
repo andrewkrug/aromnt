@@ -108,7 +108,19 @@ Every regular file, live or deleted, that looks like text and is up to 50 MiB is
 41 kinds of data: government IDs, birth, financial, credential, health and work data, keys and
 others. Results are in `pii/` in the report directory, as text, HTML and `findings.tsv`. **Each
 one names the volume and the disks that hold that file's data, with block device, WWN and LUN.**
-Values are never written, only file names, kinds and counts.
+The report has no values, only file names, kinds and counts.
+
+To check findings, `--pii-values` writes the matched text too, each with its file or volume, byte offset
+and disks. It is masked: only separators, words that the pattern looks for (such as `password`) and the last
+four digits of numbers with nine or more are left, and of credentials no digits. `--pii-values=full` masks nothing.
+
+    sudo aromnt --easy --pii-values             # aromnt-report-TIME-PII-VALUES-masked.tsv
+    sudo aromnt --easy --pii-values=full        # aromnt-report-TIME-PII-VALUES-FULL.tsv
+
+The file is beside the report directory, not in it, only root can read it, and it is **not in the
+archive**. Added to the command of a finished run, it writes the values without searching again. Up to 1000 are
+listed for each kind in a file, and of raw data those in `raw_matches.tsv`; each is cut to 500 characters. What
+ClamAV, YARA and TruffleHog find is not included. Treat the full file like the evidence itself.
 
 The patterns are broad, so expect false positives. Card and routing numbers must have a valid check
 digit, and SSNs a valid range. Binary files, files over

@@ -357,6 +357,10 @@ impl Rule {
         all.filter(move |m| self.check.is_none_or(|c| c(t, m.0, m.1)))
     }
 
+    pub fn pattern(&self) -> &str {
+        self.re.as_str()
+    }
+
     pub fn reads_contents(&self) -> bool {
         self.on != On::Name
     }
@@ -608,6 +612,28 @@ impl Job {
     }
 }
 
+/// Where a file is in the mount. The path of a deleted one is its name in _deleted.
+fn mounted_file(mount: &Path, volume: &str, path: &[u8], deleted: bool) -> PathBuf {
+    if deleted {
+        mount.join("_deleted").join(volume).join(OsStr::from_bytes(path))
+    } else {
+        mount.join(volume).join(OsStr::from_bytes(path.strip_prefix(b"/").unwrap_or(path)))
+    }
+}
+
+/// The text in which a finding was made, by the method "text" or "ocr".
+pub fn text_of(f: &Finding, targets: &[Target], tmp: &Path) -> Result<Vec<u8>> {
+    let t = targets.iter().find(|t| t.name == f.group).context("no such group")?;
+    let v = t.set.volumes.iter().find(|v| v.name == f.volume).context("no such volume")?;
+    if f.method == "ocr" {
+        let mount = t.mount.as_ref().context("not mounted")?;
+        return ocr(&mounted_file(mount, &v.name, &f.path, f.deleted), extension(&f.path) == "pdf", tmp);
+    }
+    let fs = fs_of(v).context("no filesystem")?;
+    let m = fs.map(f.ino)?;
+    m.read(fs.dev(), 0, m.size.min(MAX_SIZE) as usize)
+}
+
 fn examine(j: &Job, targets: &[Target], rules: &[Rule], cfg: &Config, tools: &Tools) -> Hits {
     let (mut h, t) = (Hits::default(), &targets[j.target]);
     let v = &t.set.volumes[j.volume];
@@ -646,10 +672,7 @@ fn examine(j: &Job, targets: &[Target], rules: &[Rule], cfg: &Config, tools: &To
         },
     }
     let (true, Some(mount)) = (picture, &t.mount) else { return h };
-    let file = match &j.deleted {
-        None => mount.join(&v.name).join(OsStr::from_bytes(&j.path[1..])),
-        Some((n, _)) => mount.join("_deleted").join(&v.name).join(OsStr::from_bytes(n)),
-    };
+    let file = mounted_file(mount, &v.name, &j.path, j.deleted.is_some());
     if tools.ocr && (ext != "pdf" || tools.pdf) {
         match ocr(&file, ext == "pdf", &cfg.tmp.join(format!("{}-{}-{}", j.target, j.volume, j.ino))) {
             Err(_) => h.ocr_failed = true,
@@ -705,6 +728,16 @@ pub fn programs(cfg: &Config) -> (Vec<String>, String) {
 }
 
 pub fn scan(targets: &[Target], cfg: &Config, journal: &Journal) -> Outcome {
+    let mut out = scan_files(targets, cfg, journal);
+    malware(targets, cfg, journal, &mut out);
+    yara(targets, cfg, journal, &mut out);
+    trufflehog(targets, cfg, journal, &mut out);
+    out.sort();
+    out
+}
+
+/// Without the scanners that search everything by themselves.
+pub fn scan_files(targets: &[Target], cfg: &Config, journal: &Journal) -> Outcome {
     let mut out = Outcome::default();
     let rules = rules();
     say("listing files for the PII scan");
@@ -769,15 +802,11 @@ pub fn scan(targets: &[Target], cfg: &Config, journal: &Journal) -> Outcome {
         }
         (true, true) => format!("OCR of pictures and PDFs: run; {ocr_failed} files failed"),
     });
-    malware(targets, cfg, journal, &mut out);
-    yara(targets, cfg, journal, &mut out);
-    trufflehog(targets, cfg, journal, &mut out);
     out.notes.push(match (&cfg.hash_url, tools.hash) {
         (None, _) => "CSAM hash matching: NOT RUN (CSAM_WEBHOOK_URL not set)".into(),
         (_, false) => "CSAM hash matching: NOT RUN (curl not found, or nothing mounted)".into(),
         _ => format!("CSAM hash matching: run; {hash_failed} files could not be checked"),
     });
-    out.sort();
     out
 }
 

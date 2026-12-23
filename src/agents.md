@@ -15,7 +15,8 @@ here, the rules, and what to look for. Case-specific tables are at the end.
 4. **Keep it local.** This package holds personal data and secrets. Do not send any of it to an
    outside service, search engine or model API unless the case owner has said you may.
 5. **Do not repeat sensitive values.** Refer to them by file, inode and type. If a value is
-   needed to make a point, mask it (`***-**-1234`).
+   needed to make a point, mask it (`***-**-1234`). The matched values are not in this package; the
+   collector may have them in a separate `-PII-VALUES-` file, so ask the case owner if you need them.
 6. **If you meet what may be child sexual abuse material, stop.** Do not open, describe, copy or
    hash it further. Tell the case owner, who must go through their legal process.
 7. **Separate fact from inference.** Give the evidence for each statement, say how sure you are,

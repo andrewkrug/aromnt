@@ -122,6 +122,23 @@ all=$(cd "$w/o6" && find . -type f ! -path "*/.state/*" -exec sha256sum {} + | s
 "$bin" --easy --image "$w/i" --output "$w/o6" >"$w/out" 2>&1 || fail "finished run"
 grep -q "NOTHING LEFT TO DO" "$w/out" || fail "did a finished run again"
 [ "$(cd "$w/o6" && find . -type f ! -path "*/.state/*" -exec sha256sum {} + | sort)" = "$all" ] || fail "finished run changed"
+# The values, on request, can be added to a finished report. They are not in it or in the archive.
+"$bin" --easy --image "$w/i" --output "$w/o6" --pii-values >"$w/out" 2>&1 || fail "masked values"
+v=$(echo "$w"/o6/aromnt-report-*-PII-VALUES-masked.tsv)
+[ "$(stat -c %a "$v")" = 600 ] || fail "mode of the values"
+grep -q "text	A1 - Social.*hd1	live	.*/hello	[0-9]*	11	[*]\{3\}-[*][*]-[0-9]\{4\}	$a" "$v" || fail "masked value of a file"
+grep -q "raw	A1 - Social.*hd3	raw.*[*]\{3\}-[*][*]-[0-9]\{4\}	" "$v" || fail "masked raw value"
+grep -q "D1 - Username.*hd2	deleted" "$v" || fail "value in a deleted file"
+if grep -qE "219-09|Example-Only" "$v"; then fail "value not masked"; fi
+grep -q "NOTHING LEFT TO DO" "$w/out" || fail "values made a new run"
+"$bin" --easy --image "$w/i" --output "$w/o6" --pii-values=full >"$w/out" 2>&1 || fail "full values"
+grep -q "219-09-" "$w"/o6/*-PII-VALUES-FULL.tsv || fail "full value missing"
+grep -q "Example-Only" "$w"/o6/*-PII-VALUES-FULL.tsv || fail "full credential missing"
+if grep -rqE "219-09|Example-Only" "$w"/o6/aromnt-report-*/ "$w/out"; then fail "a value outside its file"; fi
+for f in "$w"/o6/aromnt-report-*/pii/findings.tsv; do
+  want=$(awk -F'\t' '$3 == "text" || $3 == "raw" { n += $5 } END { print n }' "$f")
+  [ "$(($(wc -l <"$v") - 1))" = "$want" ] || fail "number of values"
+done
 "$bin" --easy --fresh --no-pii --image "$w/i" --output "$w/o6" >"$w/out" 2>&1 || fail "fresh"
 [ "$(find "$w/o6" -name report.txt | wc -l)" = 2 ] || fail "--fresh made no new report"
 
@@ -129,7 +146,7 @@ grep -q "NOTHING LEFT TO DO" "$w/out" || fail "did a finished run again"
 n=0; stops=0
 while :; do
   n=$((n + 1)); [ $n -lt 40 ] || fail "never finished"
-  if timeout -s KILL "$(awk "BEGIN { print $whole * $n / 12000 }")" "$bin" --easy --image "$w/j" --output "$w/o8" >"$w/out" 2>&1; then break; fi
+  if timeout -s KILL "$(awk "BEGIN { print $whole * $n / 12000 }")" "$bin" --easy --image "$w/j" --output "$w/o8" --pii-values >"$w/out" 2>&1; then break; fi
   grep -q "^error:" "$w/out" && fail "going on after a stop"
   stops=$((stops + 1))
 done
@@ -142,6 +159,8 @@ for f in "${a#/dev/}" "${b#/dev/}"; do cmp "$w/i/$f.img.xz" "$w/j/$f.img.xz" || 
 for f in pii/findings.tsv pii/raw_matches.tsv signs/signs.tsv; do
   cmp "$w/r5/$f" "$w"/o8/aromnt-report-*/$f || fail "resumed $f differs"
 done
+cmp "$v" "$w"/o8/*-PII-VALUES-masked.tsv || fail "values of a resumed run differ"
+if tar -tJf "$w"/o8/*.tar.xz | grep -q VALUES; then fail "values in the archive"; fi
 # An image that 0.8.0 left half done, without notes, and one of another disk with the same name.
 mkdir "$w/k"; head -c 4400000 "$w/i/${a#/dev/}.img.xz" >"$w/k/${a#/dev/}.img.xz.partial"
 echo other >"$w/k/${b#/dev/}.img.xz"

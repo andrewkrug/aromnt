@@ -15,6 +15,7 @@ use aromnt::lvm::hex;
 use aromnt::package::{self, Item};
 use aromnt::pii::{self, Target};
 use aromnt::pii_report::{self, About, Ids};
+use aromnt::pii_values::{self, Show};
 use aromnt::progress::{announce, gib, log_to, plan as plan_work, plan_untimed, say, Work};
 use aromnt::raw;
 use aromnt::volumes::{Content, Options, Set, Source};
@@ -66,6 +67,8 @@ pub struct Choices {
     pub output: PathBuf,
     pub images: Option<PathBuf>,
     pub pii: bool,
+    /// Also write down what was matched.
+    pub values: Option<Show>,
     pub hunt: bool,
     pub raw: bool,
     pub package: bool,
@@ -144,7 +147,7 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     let run = Run::find(&want.output, &run_key(&groups, &ids, &want, &settings), &now, want.fresh)?;
     let dir = run.dir.clone();
     if let Some(done) = &run.done {
-        return show_finished(&run, done, groups, &mut out);
+        return show_finished(&run, done, groups, &want, &ids, cfg, &mut out);
     }
     let started = run.starts[0].clone();
     out.save_to(&dir.join("report.txt"))?;
@@ -258,6 +261,9 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
         pii_report::summary(&found, &about, &mut out)?;
         writeln!(out, "Details: {}", p.display())?;
         restricted = pii_report::unique(&found.restricted);
+        if let Some(show) = want.values {
+            values(&dir, show, &found, &raw, &targets, &ids, &cfg, &mut out)?;
+        }
     } else {
         writeln!(out, "\nPERSONAL DATA, SECRETS AND MALWARE\nnot searched (--no-pii)")?;
     }
@@ -353,7 +359,42 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     run.finish(&utc_now())
 }
 
+/// Write what the PII scan matched to a file beside the report.
+#[allow(clippy::too_many_arguments)]
+fn values(
+    dir: &Path,
+    show: Show,
+    found: &pii::Outcome,
+    raw: &raw::Outcome,
+    targets: &[Target],
+    ids: &Ids,
+    cfg: &pii::Config,
+    out: &mut Report,
+) -> Result<()> {
+    let to = pii_values::path(dir, show);
+    say("reading the matched values again, to write them down");
+    let n = pii_values::write(&to, found, raw, targets, ids, cfg.jobs, &cfg.tmp, show)?;
+    let _ = fs::remove_dir_all(&cfg.tmp);
+    writeln!(
+        out,
+        "Values, {}: {} in {}",
+        if show == Show::Full { "IN FULL" } else { "masked" },
+        n.values,
+        to.display()
+    )?;
+    if n.left_out + n.failed > 0 {
+        writeln!(
+            out,
+            "    {} more matches are not listed, and {} places could not be read again",
+            n.left_out, n.failed
+        )?;
+    }
+    writeln!(out, "    That file is not in the archive. Those of ClamAV, YARA and TruffleHog are not in it")?;
+    Ok(())
+}
+
 /// What makes two runs the same: a change in any of this starts a new report.
+/// Not the values: they can be added to a finished one.
 fn run_key(groups: &BTreeMap<String, Vec<Source>>, ids: &Ids, want: &Choices, settings: &str) -> Value {
     let disk = |s: &Source| {
         let id = &ids[&s.path];
@@ -380,21 +421,42 @@ fn show_finished(
     run: &Run,
     done: &str,
     groups: BTreeMap<String, Vec<Source>>,
+    want: &Choices,
+    ids: &Ids,
+    cfg: pii::Config,
     out: &mut Report,
 ) -> Result<()> {
+    let add = want.values.filter(|s| !pii_values::path(&run.dir, *s).exists());
     let scratch = run.dir.join(STATE).join("mounts");
     empty_dir(&scratch)?;
-    let mut failed = 0;
+    let (mut failed, mut kept) = (0, vec![]);
     for (id, disks) in groups {
         match mounted_at(&format!("aromnt:{id}"))? {
-            Some(at) => writeln!(out, "still mounted on {}", at.display())?,
-            None => {
-                if let Err(e) = one(&id, disks, &scratch, out) {
+            Some(at) if add.is_none() => writeln!(out, "still mounted on {}", at.display())?,
+            _ => match one(&id, disks, &scratch, out) {
+                Ok(k) => kept.push(k),
+                Err(e) => {
                     writeln!(out, "FAILED: {e:#}")?;
                     failed += 1;
                 }
-            }
+            },
         }
+    }
+    if let (Some(show), 0) = (add, failed) {
+        let targets: Vec<Target> = kept
+            .iter()
+            .map(|k| Target { name: k.name.clone(), vgid: k.id.clone(), set: &k.set, mount: k.at.clone() })
+            .collect();
+        let cfg = pii::Config { tmp: scratch.join("tmp"), ..cfg };
+        // Both only read what they found before.
+        let raw = if want.raw {
+            raw::scan(&targets, cfg.jobs, true, want.hunt, &run.journal("raw")?)
+        } else {
+            raw::Outcome::default()
+        };
+        let found = pii::scan_files(&targets, &cfg, &run.journal("pii")?);
+        writeln!(out)?;
+        values(&run.dir, show, &found, &raw, &targets, ids, &cfg, out)?;
     }
     writeln!(
         out,

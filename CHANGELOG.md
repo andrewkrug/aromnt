@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0 (2026-12-23)
+
+- `--easy --pii-values` also writes the text that the PII patterns matched, masked (`***-**-1234`), and
+  `--pii-values=full` writes it as it is. It goes to a file of its own beside the report, readable
+  only by root and never in the archive. It can be added to a finished report without searching again
+
 ## 0.9.1 (2026-12-23)
 
 - JFS2: where the fields of an inode are is now found out for each filesystem, by following it from the
