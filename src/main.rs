@@ -18,7 +18,7 @@ mod easy;
 #[command(version, arg_required_else_help = true, args_conflicts_with_subcommands = true)]
 struct Cli {
     /// Do everything: find attached AIX disks (or use those given), set them read-only,
-    /// report on them, list deleted files, search for personal data, leave them mounted in
+    /// report on them, list deleted files, search for personal data and signs of tampering, leave them mounted in
     /// /mnt/aix-*, and pack the results in one archive
     #[arg(long, value_name = "DISK", num_args = 0..)]
     easy: Option<Vec<PathBuf>>,
@@ -32,6 +32,9 @@ struct Cli {
     /// With --easy: do not search files for personal data, secrets and malware
     #[arg(long, requires = "easy")]
     no_pii: bool,
+    /// With --easy: do not look for signs of intrusion and tampering, or make a timeline
+    #[arg(long, requires = "easy")]
+    no_hunt: bool,
     /// With --easy: do not make the compressed archive (.tar.xz) of the results
     #[arg(long, requires = "easy")]
     no_package: bool,
@@ -205,12 +208,13 @@ fn run() -> Result<()> {
                 report: cli.report_dir,
                 images: cli.image,
                 pii: !cli.no_pii,
+                hunt: !cli.no_hunt,
                 package: !cli.no_package,
             },
         );
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (disks, cli.report_dir, cli.image, cli.no_pii, cli.no_package);
+            let _ = (disks, cli.report_dir, cli.image, cli.no_pii, cli.no_hunt, cli.no_package);
             bail!("--easy is only supported on Linux");
         }
     }

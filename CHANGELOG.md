@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0 (2026-12-23)
+
+- `--easy` looks for signs of intrusion, tampering and cover-up, and writes a timeline of all
+  files for `mactime`. `--no-hunt` leaves it out
+- Documented how to mount `.img` files
+
 ## 0.4.0 (2026-12-23)
 
 - `--easy` searches live and deleted files for personal data, secrets and malware. Each finding

@@ -30,6 +30,8 @@ here, the rules, and what to look for. Case-specific tables are at the end.
 | `report/<group>/deleted-<volume>.txt` | Deleted files whose inodes survive |
 | `report/pii/findings.tsv` | One row per file and type of data found, with volume, disk, WWN and LUN |
 | `report/pii/pii_report.txt`, `.html` | The same for reading, with what was not checked |
+| `report/signs/signs.txt`, `.tsv` | Signs of intrusion, tampering or cover-up, by severity, with location |
+| `report/signs/timeline.body` | Times of every file, live and deleted, for `mactime -b` (The Sleuth Kit) |
 | `images/*.img` | Raw images of whole disks, if they were taken |
 | `images/*.img.info.txt` | Which disk each image came from, and its hashes |
 | `images/*.img.errors.txt` | Areas that could not be read and are zeros in the image |
@@ -43,6 +45,7 @@ here, the rules, and what to look for. Case-specific tables are at the end.
 
        sudo aromnt --easy images/*.img --no-package --report-dir /tmp/new-report
 
+   A single volume image, such as one saved from `_raw`, mounts the same way.
    Files are then in `/mnt/aix-*/<volume>/`, deleted ones in `/mnt/aix-*/_deleted/<volume>/`.
    Without mounting: `aromnt ls`, `cat`, `stat` and `deleted` work on the images directly.
 4. If there are no images, work from the report files and say so.
@@ -59,6 +62,13 @@ A link such as `/var/adm/x` points at *your* machine when followed from a mount:
 links inside the evidence yourself.
 
 ## What to analyse
+
+Begin with `report/signs/signs.txt`. Check every High and Medium entry against the evidence and say
+whether it is malicious, innocent or undecided, and why. It is a set of automatic checks: nothing
+found does not mean nothing happened. `timeline.body` then shows what else changed around the times
+that matter. A file that differs from the AIX signature database may be a replaced program, or an
+interim fix (`/usr/emgrdata`, `emgr -l`) or a configuration file: compare it with a clean copy of
+the same AIX level.
 
 **1. The system.** Host name, AIX level, network and time zone: `/etc/objrepos/CuAt` (ODM),
 `/etc/environment` (`TZ`), `/etc/hosts`, `/etc/resolv.conf`, `/etc/rc.tcpip`, `/etc/inetd.conf`,

@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use aromnt::dev::{FileDev, ReadAt};
 use aromnt::diskid::DiskId;
 use aromnt::fusefs;
+use aromnt::hunt;
 use aromnt::image;
 use aromnt::lvm::hex;
 use aromnt::package::{self, Item};
@@ -41,6 +42,7 @@ pub struct Choices {
     pub report: Option<PathBuf>,
     pub images: Option<PathBuf>,
     pub pii: bool,
+    pub hunt: bool,
     pub package: bool,
 }
 
@@ -122,6 +124,17 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
         .iter()
         .map(|k| Target { name: k.name.clone(), vgid: k.id.clone(), set: &k.set, mount: k.at.clone() })
         .collect();
+    writeln!(out, "\nSIGNS OF INTRUSION, TAMPERING OR COVER-UP")?;
+    if want.hunt {
+        let p = dir.join("signs");
+        fs::create_dir(&p)?;
+        let found = hunt::hunt(&targets);
+        hunt::write(&p, &found, &targets, &ids, &now)?;
+        hunt::summary(&found, &mut out)?;
+        writeln!(out, "Details and timeline: {}", p.display())?;
+    } else {
+        writeln!(out, "not looked for (--no-hunt)")?;
+    }
     let mut restricted = 0;
     if want.pii {
         let p = dir.join("pii");

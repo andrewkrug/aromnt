@@ -4,6 +4,7 @@ pub mod diskid;
 pub mod fs;
 #[cfg(target_os = "linux")]
 pub mod fusefs;
+pub mod hunt;
 pub mod image;
 pub mod jfs1;
 pub mod jfs2;

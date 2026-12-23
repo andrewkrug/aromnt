@@ -59,6 +59,8 @@ cmp "$b" "$w/i/${b#/dev/}.img" || fail "image 2 differs"
 sum=$(sha256sum <"$a" | cut -d' ' -f1)
 [ "$(grep -c "SHA-256 of .*$sum" "$w/i/${a#/dev/}.img.info.txt")" = 3 ] || fail "hashes before, of and after"
 grep -q "block device: ${a#/dev/} (7:" "$w/i/${a#/dev/}.img.info.txt" || fail "image not attributed"
+grep -q "^0|aix-vg1/hd1:/hello|4|r/rrw-r--r--|" "$w/r5/signs/timeline.body" || fail "timeline"
+grep -q "^SIGNS OF" "$w/r5/signs/signs.txt" "$w/r5/report.txt" || fail "signs"
 # The findings name the place, and not the value.
 grep -q "A1 - Social.*hd1.*live.*/hello.*$a" "$w/r5/pii/findings.tsv" || fail "live PII"
 grep -q "D1 - Username.*hd2.*deleted.*18_single" "$w/r5/pii/findings.tsv" || fail "deleted PII"

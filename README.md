@@ -36,8 +36,9 @@ the second line, to avoid searching others.
    the disk; the report shows which disks each one is.
 
 4. searches the files for personal data, secrets and malware (`--no-pii` to leave out),
-5. with `--image DIR`, copies each disk to a raw image,
-6. packs all of it in one archive (`--no-package` to leave out).
+5. looks for signs of intrusion and tampering, and makes a timeline (`--no-hunt` to leave out),
+6. with `--image DIR`, copies each disk to a raw image,
+7. packs all of it in one archive (`--no-package` to leave out).
 
 Disks that this system is using, or that hold nothing from AIX, are listed and not changed.
 Every inode is read, so large disks take a while. Only root can see the mounts. They do not
@@ -45,6 +46,28 @@ come back after a reboot; run it again. To unmount: `umount /mnt/aix-*`.
 
 A kernel read-only flag is not a write blocker: use one if you have it. The report contains
 names and IDs from the disks, so treat it as evidence.
+
+### Signs of intrusion, tampering and cover-up
+
+Results are in `signs/` in the report directory: `signs.txt` to read, `signs.tsv` for other tools,
+each entry with its time, volume, disk, WWN and LUN.
+
+| Area | What is looked for |
+|---|---|
+| System programs | files that differ from AIX's own signature database (`tsd.dat`), programs changed on their own and not with an update, system files anyone can change |
+| Accounts | extra UID 0 accounts, no password, shared UIDs |
+| Logins | password guessing and whether it then worked, direct root logins, `su` to root |
+| Cover-up | erased `wtmp` records, missing, empty or redirected logs and histories, clock changes, deleted logs and histories, bursts of deletion |
+| Commands | in histories, cron, `at`, `inittab` and profiles: network shells, download and run, clearing logs, setting file times, making set-UID programs, copying data out. Passwords are masked |
+| Back doors | set-UID copies of shells, set-UID programs in odd places, `LDR_PRELOAD`, shells from `inetd`, `+` in `.rhosts`, SSH keys, programs that root runs and others can change |
+| Hiding places | files under a mount point (invisible while the system ran), files in `/dev`, names made of dots or spaces, programs and large archives in temporary directories |
+
+**These are leads, not proof.** Administrators and updates cause many of them, and an intruder with
+root can alter anything, the signature database included. Nothing found does not mean nothing
+happened.
+
+`timeline.body` has the times of every file, live and deleted. With The Sleuth Kit:
+`mactime -b timeline.body -z UTC -d > timeline.csv`.
 
 ### Personal data, secrets and malware
 
@@ -158,6 +181,24 @@ Without mounting: `aromnt ls hd4:/etc DISK...`, `aromnt cat hd4:/etc/passwd DISK
 | `--mirror N` | read only mirror copy N, to compare copies |
 | `--scan` | ignore LVM and search the whole disk for filesystems |
 | `--allow-other` | (mount) let other users see the files |
+
+### Mounting `.img` files
+
+Linux cannot mount AIX filesystems itself, so `mount -o loop` fails on all of these. aromnt mounts
+them, always read-only.
+
+    # Images of whole disks: give all disks of a volume group
+    aromnt --easy /evidence/case1/disk1.img /evidence/case1/disk2.img
+
+    # One volume, saved or straight from _raw
+    mkdir -p /mnt/var
+    aromnt mount --deleted /mnt/var /mnt/aix-rootvg/_raw/hd9var.img     # files in /mnt/var/hd9var
+
+Volumes such as `hd5`, `hd6`, `hd8` and dump devices have no filesystem, so there is nothing to
+mount. Read them directly:
+
+    strings -n 8 /mnt/aix-rootvg/_raw/hd6.img | less
+    losetup -r -f --show /mnt/aix-rootvg/_raw/hd6.img       # for tools that want a block device
 
 ## Install with Ansible
 
