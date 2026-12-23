@@ -78,7 +78,9 @@ grep -q "already mounted on /mnt/aix-vg1" "$w/out" || fail "second run did not n
 grep -q "TruffleHog.*FAILED.*could not read.*snap connect" "$w/r2/report.txt" || fail "blind TruffleHog not noticed"
 
 # Images of the AIX disks, and only those.
+t0=$(date +%s%N)
 "$bin" --easy --image "$w/i" --output "$w/o5" >"$w/out" 2>&1 || fail "imaging"
+whole=$((($(date +%s%N) - t0) / 1000000)) # milliseconds that a run takes here
 mv "$w/o5"/aromnt-report-*/ "$w/r5"
 xz -dc "$w/i/${a#/dev/}.img.xz" | cmp "$a" - || fail "image 1 differs"
 xz -dc "$w/i/${b#/dev/}.img.xz" | cmp "$b" - || fail "image 2 differs"
@@ -125,8 +127,8 @@ grep -q "NOTHING LEFT TO DO" "$w/out" || fail "did a finished run again"
 # Stopped at any moment, the same command goes on and gets the same results.
 n=0; stops=0
 while :; do
-  n=$((n + 1)); [ $n -lt 80 ] || fail "never finished"
-  if timeout -s KILL "$(awk "BEGIN { print $n * 0.04 }")" "$bin" --easy --image "$w/j" --output "$w/o8" >"$w/out" 2>&1; then break; fi
+  n=$((n + 1)); [ $n -lt 40 ] || fail "never finished"
+  if timeout -s KILL "$(awk "BEGIN { print $whole * $n / 12000 }")" "$bin" --easy --image "$w/j" --output "$w/o8" >"$w/out" 2>&1; then break; fi
   grep -q "^error:" "$w/out" && fail "going on after a stop"
   stops=$((stops + 1))
 done
