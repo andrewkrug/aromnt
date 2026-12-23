@@ -6,17 +6,20 @@
 
 use crate::deleted::Data;
 use crate::fs::{FileMap, Fs, Src, ROOT_INO, S_IFMT, S_IFREG};
+use crate::journal::Journal;
+use crate::progress::{say, waiting, Progress, Work};
 use crate::raw;
 use crate::volumes::{Set, Volume};
 use anyhow::{bail, Context, Result};
 use regex::bytes::{Regex, RegexBuilder};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -550,8 +553,9 @@ struct Tools {
 /// What one file led to.
 #[derive(Default)]
 struct Hits {
-    found: Vec<Finding>,
-    restricted: Option<Finding>,
+    /// (rule, method, matches)
+    found: Vec<(usize, &'static str, u64)>,
+    restricted: bool,
     binary: bool,
     too_big: bool,
     unreadable: bool,
@@ -559,31 +563,62 @@ struct Hits {
     hash_failed: bool,
 }
 
+impl Hits {
+    fn save(&self) -> Value {
+        json!([self.found, self.restricted, self.binary, self.too_big])
+    }
+    fn load(v: &Value) -> Option<Self> {
+        let found = v[0].as_array()?.iter().map(|f| {
+            let method = ["name", "text", "ocr"].into_iter().find(|m| f[1] == *m)?;
+            Some((f[0].as_u64()? as usize, method, f[2].as_u64()?))
+        });
+        Some(Self {
+            found: found.collect::<Option<_>>()?,
+            restricted: v[1].as_bool()?,
+            binary: v[2].as_bool()?,
+            too_big: v[3].as_bool()?,
+            ..Self::default()
+        })
+    }
+}
+
+impl Job {
+    fn key(&self) -> String {
+        format!("{}:{}:{}:{}", self.target, self.volume, self.ino, self.deleted.is_some())
+    }
+
+    fn finding(&self, targets: &[Target], r: Option<&Rule>, method: &'static str, matches: u64) -> Finding {
+        let t = &targets[self.target];
+        let v = &t.set.volumes[self.volume];
+        let map = fs_of(v).and_then(|f| f.map(self.ino).ok());
+        Finding {
+            label: r.map_or(String::new(), |r| r.label.into()),
+            category: r.map_or("", |r| r.category),
+            method,
+            detail: String::new(),
+            matches,
+            group: t.name.clone(),
+            volume: v.name.clone(),
+            path: self.path.clone(),
+            ino: self.ino,
+            deleted: self.deleted.is_some(),
+            reused: self.deleted.as_ref().is_some_and(|d| d.1),
+            disks: disks_of(v, self.ino, map.as_ref()),
+        }
+    }
+}
+
 fn examine(j: &Job, targets: &[Target], rules: &[Rule], cfg: &Config, tools: &Tools) -> Hits {
     let (mut h, t) = (Hits::default(), &targets[j.target]);
     let v = &t.set.volumes[j.volume];
     let Some(fs) = fs_of(v) else { return h };
     let map = fs.map(j.ino);
-    let finding = |r: Option<&Rule>, method, matches| Finding {
-        label: r.map_or(String::new(), |r| r.label.into()),
-        category: r.map_or("", |r| r.category),
-        method,
-        detail: String::new(),
-        matches,
-        group: t.name.clone(),
-        volume: v.name.clone(),
-        path: j.path.clone(),
-        ino: j.ino,
-        deleted: j.deleted.is_some(),
-        reused: j.deleted.as_ref().is_some_and(|d| d.1),
-        disks: disks_of(v, j.ino, map.as_ref().ok()),
-    };
     let ext = extension(&j.path);
     let picture = PICTURES.contains(&&*ext);
     if picture || DOCUMENTS.contains(&&*ext) {
         let name = j.path.rsplit(|&c| c == b'/').next().unwrap_or_default();
-        for r in rules.iter().filter(|r| r.on == On::Name && r.re.is_match(name)) {
-            h.found.push(finding(Some(r), "name", 1));
+        for (i, _) in rules.iter().enumerate().filter(|(_, r)| r.on == On::Name && r.re.is_match(name)) {
+            h.found.push((i, "name", 1));
         }
     }
     let Ok(m) = &map else {
@@ -601,10 +636,10 @@ fn examine(j: &Job, targets: &[Target], rules: &[Rule], cfg: &Config, tools: &To
         Ok(_) => match m.read(fs.dev(), 0, m.size as usize) {
             Err(_) => h.unreadable = true,
             Ok(b) => {
-                for r in rules.iter().filter(|r| r.on != On::Name) {
+                for (i, r) in rules.iter().enumerate().filter(|(_, r)| r.on != On::Name) {
                     let n = r.count(&b);
                     if n > 0 {
-                        h.found.push(finding(Some(r), "text", n));
+                        h.found.push((i, "text", n));
                     }
                 }
             }
@@ -619,10 +654,10 @@ fn examine(j: &Job, targets: &[Target], rules: &[Rule], cfg: &Config, tools: &To
         match ocr(&file, ext == "pdf", &cfg.tmp.join(format!("{}-{}-{}", j.target, j.volume, j.ino))) {
             Err(_) => h.ocr_failed = true,
             Ok(text) => {
-                for r in rules.iter().filter(|r| r.on != On::Name) {
+                for (i, r) in rules.iter().enumerate().filter(|(_, r)| r.on != On::Name) {
                     let n = r.count(&text);
                     if n > 0 {
-                        h.found.push(finding(Some(r), "ocr", n));
+                        h.found.push((i, "ocr", n));
                     }
                 }
             }
@@ -631,18 +666,49 @@ fn examine(j: &Job, targets: &[Target], rules: &[Rule], cfg: &Config, tools: &To
     if tools.hash {
         match hash_listed(&file, cfg) {
             Err(_) => h.hash_failed = true,
-            Ok(true) => h.restricted = Some(finding(None, "hash", 1)),
+            Ok(true) => h.restricted = true,
             Ok(false) => {}
         }
     }
     h
 }
 
-pub fn scan(targets: &[Target], cfg: &Config) -> Outcome {
+/// How many files there are to search, without looking at their names.
+pub fn amount(targets: &[Target]) -> u64 {
+    let mut n = 0;
+    for fs in targets.iter().flat_map(|t| &t.set.volumes).filter_map(fs_of) {
+        let _ = fs.for_each_inode(&mut |_, links, mode| n += (links > 0 && mode & S_IFMT == S_IFREG) as u64);
+    }
+    n
+}
+
+/// Outside programs that will run, for which no time can be given, and the settings of all.
+pub fn programs(cfg: &Config) -> (Vec<String>, String) {
+    let mut run = vec![];
+    if have(&cfg.scanner) {
+        run.push(cfg.scanner.clone());
+    }
+    if cfg.yara_rules.is_some() && have("yara") {
+        run.push("YARA".into());
+    }
+    if have_at(&cfg.trufflehog) {
+        run.push("TruffleHog".into());
+    }
+    let all = format!(
+        "{run:?} {:?} {} {} {}",
+        cfg.yara_rules,
+        have("tesseract"),
+        have("pdftoppm"),
+        cfg.hash_url.is_some() && have("curl")
+    );
+    (run, all)
+}
+
+pub fn scan(targets: &[Target], cfg: &Config, journal: &Journal) -> Outcome {
     let mut out = Outcome::default();
     let rules = rules();
-    eprintln!("listing files for the PII scan");
-    let jobs = jobs(targets, &mut out);
+    say("listing files for the PII scan");
+    let mut jobs = jobs(targets, &mut out);
     out.files = jobs.len() as u64;
     let mounted = targets.iter().any(|t| t.mount.is_some());
     let tools = Tools {
@@ -650,34 +716,50 @@ pub fn scan(targets: &[Target], cfg: &Config) -> Outcome {
         pdf: have("pdftoppm"),
         hash: mounted && cfg.hash_url.is_some() && have("curl"),
     };
-    let (next, bytes_done) = (AtomicUsize::new(0), AtomicU64::new(0));
-    let (all, last) = (Mutex::new(vec![]), Mutex::new(Instant::now()));
+    let mut all = vec![];
+    // Those with a result move to the front.
+    jobs.sort_by_key(|j| journal.get(&j.key()).is_none());
+    for (n, j) in jobs.iter().enumerate() {
+        match journal.get(&j.key()).and_then(Hits::load) {
+            Some(h) => all.push((n, h)),
+            None => break,
+        }
+    }
+    let before = all.len();
+    if before > 0 {
+        say(&format!("PII scan: {before} files were searched by an earlier run"));
+    }
+    let progress = Progress::new("PII scan".into(), Work::Files, out.files, before as u64);
+    let (next, all) = (AtomicUsize::new(before), Mutex::new(all));
     std::thread::scope(|s| {
         for _ in 0..cfg.jobs {
             s.spawn(|| {
-                while let Some(j) = jobs.get(next.fetch_add(1, Relaxed)) {
+                loop {
+                    let n = next.fetch_add(1, Relaxed);
+                    let Some(j) = jobs.get(n) else { break };
                     let h = examine(j, targets, &rules, cfg, &tools);
-                    let n = bytes_done.fetch_add(1, Relaxed) + 1;
-                    all.lock().unwrap().push(h);
-                    let mut l = last.lock().unwrap();
-                    if l.elapsed() >= Duration::from_secs(5) {
-                        *l = Instant::now();
-                        eprintln!("PII scan: {n} of {} files", jobs.len());
+                    // What failed is tried again.
+                    if !(h.unreadable || h.ocr_failed || h.hash_failed) {
+                        journal.put(&j.key(), h.save());
                     }
+                    all.lock().unwrap().push((n, h));
+                    progress.add(1);
                 }
             });
         }
     });
     let (mut ocr_failed, mut hash_failed) = (0, 0);
-    for h in all.into_inner().unwrap() {
+    drop(progress);
+    for (n, h) in all.into_inner().unwrap() {
+        let j = &jobs[n];
         out.binary += h.binary as u64;
         out.too_big += h.too_big as u64;
         out.unreadable += h.unreadable as u64;
         out.searched += !(h.binary || h.too_big || h.unreadable) as u64;
         ocr_failed += h.ocr_failed as u64;
         hash_failed += h.hash_failed as u64;
-        out.findings.extend(h.found);
-        out.restricted.extend(h.restricted);
+        out.findings.extend(h.found.into_iter().map(|(r, m, n)| j.finding(targets, Some(&rules[r]), m, n)));
+        out.restricted.extend(h.restricted.then(|| j.finding(targets, None, "hash", 1)));
     }
     out.notes.push("text and file name patterns: run".into());
     out.notes.push(match (tools.ocr, tools.pdf) {
@@ -687,9 +769,9 @@ pub fn scan(targets: &[Target], cfg: &Config) -> Outcome {
         }
         (true, true) => format!("OCR of pictures and PDFs: run; {ocr_failed} files failed"),
     });
-    malware(targets, cfg, &mut out);
-    yara(targets, cfg, &mut out);
-    trufflehog(targets, cfg, &mut out);
+    malware(targets, cfg, journal, &mut out);
+    yara(targets, cfg, journal, &mut out);
+    trufflehog(targets, cfg, journal, &mut out);
     out.notes.push(match (&cfg.hash_url, tools.hash) {
         (None, _) => "CSAM hash matching: NOT RUN (CSAM_WEBHOOK_URL not set)".into(),
         (_, false) => "CSAM hash matching: NOT RUN (curl not found, or nothing mounted)".into(),
@@ -863,7 +945,23 @@ fn trace(t: &Target, path: &[u8], label: &str, method: &'static str, detail: Str
     })
 }
 
-fn malware(targets: &[Target], cfg: &Config, out: &mut Outcome) {
+/// Run a scanner, unless an earlier run has its complete output.
+fn run_once(journal: &Journal, key: &str, c: &mut Command, good: &[i32]) -> Result<(Option<i32>, Vec<u8>)> {
+    let old = journal.get(key).and_then(|v| {
+        let text = v[1].as_array()?.iter().map(|b| Some(b.as_u64()? as u8)).collect::<Option<_>>()?;
+        Some((Some(v[0].as_i64()? as i32), text))
+    });
+    if let Some(r) = old {
+        return Ok(r);
+    }
+    let r = run(c, b"", None)?;
+    if r.0.is_some_and(|c| good.contains(&c)) {
+        journal.put(key, json!([r.0, r.1]));
+    }
+    Ok(r)
+}
+
+fn malware(targets: &[Target], cfg: &Config, journal: &Journal, out: &mut Outcome) {
     let what = format!("malware scan ({})", cfg.scanner);
     if !have(&cfg.scanner) || targets.iter().all(|t| t.mount.is_none()) {
         out.notes.push(format!("{what}: NOT RUN (program not found, or nothing mounted)"));
@@ -871,7 +969,7 @@ fn malware(targets: &[Target], cfg: &Config, out: &mut Outcome) {
     }
     let (mut lost, mut trouble) = (0, false);
     for t in targets.iter().filter(|t| t.mount.is_some()) {
-        eprintln!("running {what} on {}", t.name);
+        let _w = waiting(&format!("running {what} on {}", t.name));
         let mut c = Command::new(&cfg.scanner);
         c.args(["--infected", "--no-summary"]);
         if !cfg.scanner.ends_with("clamdscan") {
@@ -879,7 +977,12 @@ fn malware(targets: &[Target], cfg: &Config, out: &mut Outcome) {
             c.args(["-r", "--follow-dir-symlinks=0", "--follow-file-symlinks=0"]);
             c.args(["--max-filesize=50M", "--max-scansize=50M"]);
         }
-        match run(c.args(mounted_dirs(t)), b"", None) {
+        match run_once(
+            journal,
+            &format!("malware {} {:?}", t.vgid, t.mount),
+            c.args(mounted_dirs(t)),
+            &[0, 1],
+        ) {
             // 1 means that something was found.
             Ok((code, text)) => {
                 trouble |= !matches!(code, Some(0 | 1));
@@ -905,7 +1008,7 @@ fn malware(targets: &[Target], cfg: &Config, out: &mut Outcome) {
     out.notes.push(n);
 }
 
-fn yara(targets: &[Target], cfg: &Config, out: &mut Outcome) {
+fn yara(targets: &[Target], cfg: &Config, journal: &Journal, out: &mut Outcome) {
     let Some(rules) = &cfg.yara_rules else {
         return out.notes.push("YARA scan: NOT RUN (YARA_RULES_PATH not set)".into());
     };
@@ -927,11 +1030,12 @@ fn yara(targets: &[Target], cfg: &Config, out: &mut Outcome) {
     }
     let (mut lost, mut trouble) = (0, false);
     for t in targets.iter().filter(|t| t.mount.is_some()) {
-        eprintln!("running YARA on {}", t.name);
+        let _w = waiting(&format!("running YARA on {}", t.name));
         for d in mounted_dirs(t) {
             let mut c = Command::new("yara");
+            let key = format!("yara {} {}", t.vgid, d.display());
             c.args(["-r", "-N", "-w", "-a", "60"]).args(&files).arg(d);
-            match run(&mut c, b"", None) {
+            match run_once(journal, &key, &mut c, &[0]) {
                 Ok((code, text)) => {
                     trouble |= code != Some(0);
                     for l in text.split(|&c| c == b'\n') {
@@ -962,7 +1066,7 @@ fn yara(targets: &[Target], cfg: &Config, out: &mut Outcome) {
 /// It is told not to verify: that would log in to other people's systems with keys from
 /// the evidence, and warn whoever watches them. Its output holds the secrets themselves,
 /// so only the kind and place are taken from it.
-fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
+fn trufflehog(targets: &[Target], cfg: &Config, journal: &Journal, out: &mut Outcome) {
     let what = "TruffleHog credential scan";
     if !have_at(&cfg.trufflehog) || targets.iter().all(|t| t.mount.is_none()) {
         return out.notes.push(format!("{what}: NOT RUN (program not found, or nothing mounted)"));
@@ -977,7 +1081,16 @@ fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
     let (mut lost, mut trouble, mut blind, mut raw) = (0, false, false, 0);
     for t in targets {
         let Some(mount) = &t.mount else { continue };
-        eprintln!("running TruffleHog on {}", t.name);
+        raw += t.set.volumes.iter().filter(|v| fs_of(v).is_none()).count();
+        let key = format!("trufflehog {} {}", t.vgid, mount.display());
+        if let Some(old) = journal.get(&key).and_then(Value::as_array) {
+            for o in old {
+                let (f, kind) = (o[0].as_str().unwrap_or(""), o[1].as_str().unwrap_or(""));
+                lost += secret(t, f, kind, o[2].as_u64().unwrap_or(1), o[3].as_u64().unwrap_or(0), out);
+            }
+            continue;
+        }
+        let _w = waiting(&format!("running TruffleHog on {}", t.name));
         let mut c = Command::new(&cfg.trufflehog);
         c.args(["filesystem", "--json", "--no-verification", "--no-update"]);
         c.arg(format!("--concurrency={}", cfg.jobs)).args(no_ignore.then_some("--no-ignore-tag"));
@@ -985,7 +1098,6 @@ fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
         // Paging space and dumps hold pieces of memory.
         for v in t.set.volumes.iter().filter(|v| fs_of(v).is_none()) {
             c.arg(mount.join("_raw").join(format!("{}.img", v.name)));
-            raw += 1;
         }
         // It unpacks archives into temporary files, which must not stay behind.
         if !snap {
@@ -1002,8 +1114,11 @@ fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
         };
         // Failures inside a scan show only in its log.
         let log = std::fs::read(&log).unwrap_or_default();
-        blind |= nothing.is_match(&log);
-        trouble |= code != Some(0) || log.windows(15).any(|w| w == br#""level":"error""#);
+        let nothing = nothing.is_match(&log);
+        let failed = code != Some(0) || log.windows(15).any(|w| w == br#""level":"error""#);
+        blind |= nothing;
+        trouble |= failed;
+        let lost_before = lost;
         // (file, kind) -> (matches, first line)
         let mut found: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
         for l in text.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
@@ -1018,12 +1133,12 @@ fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
                 _ => lost += 1,
             }
         }
+        if !nothing && !failed && lost == lost_before {
+            // Kinds and places only, not the secrets.
+            journal.put(&key, found.iter().map(|((f, k), (n, l))| json!([f, k, n, l])).collect());
+        }
         for ((file, kind), (n, line)) in found {
-            let label = format!("{TRUFFLEHOG}{kind}");
-            match trace(t, file.as_bytes(), &label, "trufflehog", format!("first at line {line}")) {
-                Some(f) => out.findings.push(Finding { category: "Secrets", matches: n, ..f }),
-                None => lost += n,
-            }
+            lost += secret(t, &file, &kind, n, line, out);
         }
     }
     let mut n = format!(
@@ -1043,6 +1158,18 @@ fn trufflehog(targets: &[Target], cfg: &Config, out: &mut Outcome) {
         n += &format!("; {lost} matches could not be traced to a file");
     }
     out.notes.push(n);
+}
+
+/// Add what TruffleHog found in a file. Returns how many matches could not be traced.
+fn secret(t: &Target, file: &str, kind: &str, n: u64, line: u64, out: &mut Outcome) -> u64 {
+    let label = format!("{TRUFFLEHOG}{kind}");
+    match trace(t, file.as_bytes(), &label, "trufflehog", format!("first at line {line}")) {
+        Some(f) => {
+            out.findings.push(Finding { category: "Secrets", matches: n, ..f });
+            0
+        }
+        None => n,
+    }
 }
 
 /// A file: group, volume, deleted or not, inode.

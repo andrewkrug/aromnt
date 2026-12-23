@@ -108,8 +108,45 @@ mv "$w"/x/aromnt-report-* "$w/x/r5"
 (cd "$w/x/r5" && sha256sum -c MANIFEST.sha256 >/dev/null) || fail "archive contents"
 cmp "$w/i/MANIFEST.sha256" "$w/x/r5/images/MANIFEST.sha256" || fail "image manifest in the archive"
 grep -q "| ${a#/dev/}.img.xz | $a |.*$sum | [0-9a-f]* | yes" "$w/x/r5/AGENTS.md" || fail "AGENTS.md"
-if "$bin" --easy --image "$w/i" --output "$w/o6" >"$w/out" 2>&1; then fail "overwrote images"; fi
-grep -q "not overwriting" "$w/out" || fail "wrong reason"
+# The same again: images are kept, in any run, and a finished run is left as it is.
+kept=$(cd "$w/i" && ls -l --time-style=full-iso && cat MANIFEST.sha256)
+"$bin" --easy --image "$w/i" --output "$w/o6" >"$w/out" 2>&1 || fail "images were there"
+[ "$(cd "$w/i" && ls -l --time-style=full-iso && cat MANIFEST.sha256)" = "$kept" ] || fail "images changed"
+grep -q "has it already" "$w/out" || fail "kept images not reported"
+tar -xJOf "$w"/o6/*.tar.xz --wildcards '*/AGENTS.md' | grep -q "$sum .*yes" || fail "kept images not in the archive"
+if tar -tJf "$w"/o6/*.tar.xz | grep -q "[.]state"; then fail "state in the archive"; fi
+all=$(cd "$w/o6" && find . -type f ! -path "*/.state/*" -exec sha256sum {} + | sort)
+"$bin" --easy --image "$w/i" --output "$w/o6" >"$w/out" 2>&1 || fail "finished run"
+grep -q "NOTHING LEFT TO DO" "$w/out" || fail "did a finished run again"
+[ "$(cd "$w/o6" && find . -type f ! -path "*/.state/*" -exec sha256sum {} + | sort)" = "$all" ] || fail "finished run changed"
+"$bin" --easy --fresh --no-pii --image "$w/i" --output "$w/o6" >"$w/out" 2>&1 || fail "fresh"
+[ "$(find "$w/o6" -name report.txt | wc -l)" = 2 ] || fail "--fresh made no new report"
+
+# Stopped at any moment, the same command goes on and gets the same results.
+n=0; stops=0
+while :; do
+  n=$((n + 1)); [ $n -lt 80 ] || fail "never finished"
+  if timeout -s KILL "$(awk "BEGIN { print $n * 0.04 }")" "$bin" --easy --image "$w/j" --output "$w/o8" >"$w/out" 2>&1; then break; fi
+  grep -q "^error:" "$w/out" && fail "going on after a stop"
+  stops=$((stops + 1))
+done
+[ $stops -gt 1 ] || fail "was not stopped"
+[ "$(find "$w/o8" -name report.txt | wc -l)" = 1 ] || fail "a new report for each stop"
+grep -q "^Stopped and continued" "$w"/o8/*/report.txt || fail "stops not reported"
+[ "$(find "$w/j" -type f | wc -l)" = 3 ] || fail "files left with the images"
+(cd "$w/j" && sha256sum -c --strict MANIFEST.sha256 >/dev/null) || fail "resumed image checksums"
+for f in "${a#/dev/}" "${b#/dev/}"; do cmp "$w/i/$f.img.xz" "$w/j/$f.img.xz" || fail "resumed image differs"; done
+for f in pii/findings.tsv pii/raw_matches.tsv signs/signs.tsv; do
+  cmp "$w/r5/$f" "$w"/o8/aromnt-report-*/$f || fail "resumed $f differs"
+done
+# An image that 0.8.0 left half done, without notes, and one of another disk with the same name.
+mkdir "$w/k"; head -c 4400000 "$w/i/${a#/dev/}.img.xz" >"$w/k/${a#/dev/}.img.xz.partial"
+echo other >"$w/k/${b#/dev/}.img.xz"
+"$bin" --easy --image "$w/k" --output "$w/o9" >"$w/out" 2>&1 || fail "old partial image"
+cmp "$w/i/${a#/dev/}.img.xz" "$w/k/${a#/dev/}.img.xz" || fail "old partial image differs"
+[ "$(cat "$w/k/${b#/dev/}.img.xz")" = other ] || fail "overwrote another file"
+cmp "$w/i/${b#/dev/}.img.xz" "$w/k/${b#/dev/}-2.img.xz" || fail "second name"
+grep -q "estimate for all searches and images: about .* min (at [0-9:]* " "$w"/o9/*/run.log || fail "no estimate in the log"
 
 # Only our mounts, and an account of what is in the way.
 if "$bin" unmount "$w/live" >"$w/out" 2>&1; then fail "unmounted something else"; fi

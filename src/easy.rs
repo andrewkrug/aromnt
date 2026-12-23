@@ -1,5 +1,6 @@
 //! `aromnt --easy`: find AIX disks, protect them, report, and leave them mounted.
 
+use crate::resume::{self, Plan, Run, STATE};
 use crate::{print_deleted, print_info};
 use anyhow::{bail, ensure, Context, Result};
 #[cfg(test)]
@@ -8,13 +9,16 @@ use aromnt::diskid::DiskId;
 use aromnt::fusefs;
 use aromnt::hunt;
 use aromnt::image;
+use aromnt::journal::Journal;
 use aromnt::lvm::hex;
 use aromnt::package::{self, Item};
 use aromnt::pii::{self, Target};
 use aromnt::pii_report::{self, About, Ids};
+use aromnt::progress::{announce, gib, log_to, plan as plan_work, plan_untimed, say, Work};
 use aromnt::raw;
 use aromnt::volumes::{Content, Options, Set, Source};
 use aromnt::xz;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
@@ -25,19 +29,34 @@ use std::time::{Duration, Instant};
 
 const ROOT: &str = "/mnt";
 
-/// Prints to the terminal and to report.txt.
-struct Report(File);
+/// Prints to the terminal and to report.txt, or keeps what is for the latter until that is known.
+struct Report {
+    file: Option<File>,
+    held: Vec<u8>,
+}
+
+impl Report {
+    fn save_to(&mut self, p: &Path) -> Result<()> {
+        let mut f = File::create(p).with_context(|| format!("creating {}", p.display()))?;
+        f.write_all(&std::mem::take(&mut self.held))?;
+        self.file = Some(f);
+        Ok(())
+    }
+}
 
 impl Write for Report {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.write_all(b)?;
+        match &mut self.file {
+            Some(f) => f.write_all(b)?,
+            None => self.held.extend(b),
+        }
         // A closed terminal must not stop the run.
         let _ = std::io::stdout().write_all(b);
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         let _ = std::io::stdout().flush();
-        self.0.flush()
+        self.file.as_mut().map_or(Ok(()), |f| f.flush())
     }
 }
 
@@ -49,6 +68,8 @@ pub struct Choices {
     pub hunt: bool,
     pub raw: bool,
     pub package: bool,
+    /// Do not go on with an earlier run.
+    pub fresh: bool,
 }
 
 /// A volume group or bare filesystem that has been reported on.
@@ -69,14 +90,8 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
         .mode(0o700)
         .create(&want.output)
         .with_context(|| format!("creating the output directory {}", want.output.display()))?;
-    let dir = want.output.join(format!("aromnt-report-{now}"));
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .with_context(|| format!("creating the report directory {}", dir.display()))?;
-    let dir = dir.canonicalize()?;
-    let mut out = Report(File::create(dir.join("report.txt"))?);
-    writeln!(out, "aromnt {} report, {now} UTC\n\nDISKS", env!("CARGO_PKG_VERSION"))?;
+    let mut out = Report { file: None, held: vec![] };
+    writeln!(out, "DISKS")?;
 
     let disks = if sources.is_empty() { attached_disks()? } else { sources.to_vec() };
     // Disks of one volume group belong together; a bare filesystem stands alone.
@@ -122,15 +137,29 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
             Err(e) => writeln!(out, "{}: SKIPPED: {e:#}", d.display())?,
         }
     }
-    if groups.is_empty() {
-        bail!("no usable AIX disks found; see {}", dir.join("report.txt").display());
+    ensure!(!groups.is_empty(), "no usable AIX disks found");
+    let cfg = pii::Config::from_env(PathBuf::new());
+    let (programs, settings) = pii::programs(&cfg);
+    let run = Run::find(&want.output, &run_key(&groups, &ids, &want, &settings), &now, want.fresh)?;
+    let dir = run.dir.clone();
+    if let Some(done) = &run.done {
+        return show_finished(&run, done, groups, &mut out);
+    }
+    let started = run.starts[0].clone();
+    out.save_to(&dir.join("report.txt"))?;
+    let log = OpenOptions::new().append(true).create(true).mode(0o600).open(dir.join("run.log"))?;
+    log_to(Some(log));
+    writeln!(out, "\naromnt {} report, started {started} UTC", env!("CARGO_PKG_VERSION"))?;
+    if run.resumed() {
+        writeln!(out, "Stopped and continued: {} UTC", run.starts[1..].join(", "))?;
+        say(&format!("going on with the run in {}", dir.display()));
     }
     let plan = match &want.images {
-        Some(d) => plan_images(groups.values().flatten(), d, &mut out)?,
+        Some(d) => plan_images(groups.values().flatten(), d, &ids, &mut out)?,
         None => vec![],
     };
     let archive = suffixed(&dir, ".tar.xz");
-    if want.package {
+    if want.package && !run.resumed() {
         ensure!(fs::symlink_metadata(&archive).is_err(), "{} already exists", archive.display());
     }
 
@@ -140,9 +169,23 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
             Ok(k) => kept.push(k),
             Err(e) => {
                 writeln!(out, "FAILED: {e:#}")?;
-                problems.push("a volume group or filesystem could not be processed");
+                problems.push("a volume group or filesystem could not be processed".to_string());
             }
         }
+    }
+    let volumes = || kept.iter().flat_map(|k| &k.set.volumes);
+    let (bad, good) = (
+        volumes().filter(|v| matches!(v.fs, Some(Err(_)))).count(),
+        volumes().filter(|v| matches!(v.fs, Some(Ok(_)))).count(),
+    );
+    if bad > 0 {
+        writeln!(
+            out,
+            "\nWARNING: {bad} OF {} FILESYSTEMS COULD NOT BE READ. Their files, deleted files and logs were NOT \
+             searched, so nothing below shows that they are clean",
+            bad + good
+        )?;
+        problems.push(format!("{bad} of {} filesystems could not be read", bad + good));
     }
     writeln!(out, "\nMOUNTED READ-ONLY")?;
     for m in kept.iter().filter_map(|k| k.at.as_ref()) {
@@ -161,16 +204,25 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
             "_raw in each mount has the same volumes as single files, for tools that need an image"
         )?;
         writeln!(out, "Unmount with: aromnt unmount")?;
-        eprintln!("the mounts can be used while the rest runs");
+        say("the mounts can be used while the rest runs");
     }
 
     let targets: Vec<Target> = kept
         .iter()
         .map(|k| Target { name: k.name.clone(), vgid: k.id.clone(), set: &k.set, mount: k.at.clone() })
         .collect();
-    let cfg = pii::Config::from_env(dir.join("pii/tmp"));
-    let raw = if want.raw && (want.pii || want.hunt) {
-        raw::scan(&targets, cfg.jobs, want.pii, want.hunt)
+    let cfg = pii::Config { tmp: dir.join("pii/tmp"), ..cfg };
+    let search_raw = want.raw && (want.pii || want.hunt);
+    if search_raw {
+        plan_work(Work::Raw, raw::amount(&targets));
+    }
+    if want.pii {
+        plan_work(Work::Files, pii::amount(&targets));
+        programs.iter().for_each(|p| plan_untimed(p));
+    }
+    announce();
+    let raw = if search_raw {
+        raw::scan(&targets, cfg.jobs, want.pii, want.hunt, &run.journal("raw")?)
     } else {
         raw::Outcome {
             notes: vec!["volumes without a filesystem, and free space: NOT SEARCHED (--no-raw)".into()],
@@ -180,10 +232,10 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     writeln!(out, "\nSIGNS OF INTRUSION, TAMPERING OR COVER-UP")?;
     if want.hunt {
         let p = dir.join("signs");
-        fs::create_dir(&p)?;
+        empty_dir(&p)?;
         let mut found = hunt::hunt(&targets);
         found.add_raw(&raw);
-        hunt::write(&p, &found, &targets, &ids, &now)?;
+        hunt::write(&p, &found, &targets, &ids, &started)?;
         hunt::summary(&found, &mut out)?;
         writeln!(out, "Details and timeline: {}", p.display())?;
     } else {
@@ -192,11 +244,11 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     let mut restricted = 0;
     if want.pii {
         let p = dir.join("pii");
-        fs::create_dir(&p)?;
-        let mut found = pii::scan(&targets, &cfg);
+        empty_dir(&p)?;
+        let mut found = pii::scan(&targets, &cfg, &run.journal("pii")?);
         found.add_raw(&raw);
         let _ = fs::remove_dir_all(p.join("tmp"));
-        let about = About { ids: &ids, targets: &targets, time: &now };
+        let about = About { ids: &ids, targets: &targets, time: &started };
         pii_report::write(&p, &found, &about)?;
         let mut f = std::io::BufWriter::new(File::create(p.join("raw_matches.tsv"))?);
         raw::write_places(&raw, &ids, &mut f)?;
@@ -213,17 +265,36 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     if !plan.is_empty() {
         writeln!(out, "\nIMAGES")?;
     }
-    for (disk, to) in &plan {
-        match image_one(disk, to, &ids[disk], &mut out) {
+    for (disk, to, how) in &plan {
+        let made = match how {
+            Plan::Keep(e) => {
+                writeln!(
+                    out,
+                    "{}: {} has it already, taken {}. Not copied or hashed again; samples are the same",
+                    disk.display(),
+                    to.display(),
+                    e.taken
+                )?;
+                Ok(Image {
+                    disk: disk.clone(),
+                    path: to.clone(),
+                    sha256: e.sha256.clone(),
+                    packed_sha256: e.packed_sha256.clone(),
+                    clean: e.clean,
+                })
+            }
+            Plan::Copy(_) => image_one(disk, to, &ids[disk], &mut out),
+        };
+        match made {
             Ok(i) => {
                 if !i.clean {
-                    problems.push("an image has unreadable areas or hashes that differ");
+                    problems.push("an image has unreadable areas or hashes that differ".into());
                 }
                 images.push(i);
             }
             Err(e) => {
                 writeln!(out, "FAILED: {}: {e:#}", disk.display())?;
-                problems.push("an image could not be made");
+                problems.push("an image could not be made".into());
             }
         }
     }
@@ -234,15 +305,17 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
             "\nNO ARCHIVE WAS MADE: {restricted} files are on the CSAM hash list. Do not copy or send this \
              evidence. Go through your legal reporting process."
         )?;
-        problems.push("files matched the CSAM hash list");
+        problems.push("files matched the CSAM hash list".into());
     } else if want.package {
-        // The report must be complete before it is packed.
+        // The report and the log must be complete before they are packed.
+        say("the searches and images are done; compressing the results");
+        log_to(None);
         writeln!(
             out,
             "\nProblems: {}",
             if problems.is_empty() { "none".into() } else { problems.join("; ") }
         )?;
-        match pack(&dir, &archive, &ids, &targets, &images, &now) {
+        match pack(&dir, &archive, &ids, &targets, &images, &started, run.resumed()) {
             Ok(p) => {
                 let o = &mut std::io::stdout();
                 writeln!(o, "\nARCHIVE TO HAND OVER\n{}", archive.display())?;
@@ -267,12 +340,77 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
             }
             Err(e) => {
                 writeln!(out, "FAILED: archive: {e:#}")?;
-                problems.push("the archive could not be made");
+                problems.push("the archive could not be made".into());
             }
         }
     }
-    ensure!(problems.is_empty(), "{}", problems.join("; "));
+    ensure!(
+        problems.is_empty(),
+        "{}\nThe same command tries again what failed, and keeps the rest",
+        problems.join("; ")
+    );
+    run.finish(&utc_now())
+}
+
+/// What makes two runs the same: a change in any of this starts a new report.
+fn run_key(groups: &BTreeMap<String, Vec<Source>>, ids: &Ids, want: &Choices, settings: &str) -> Value {
+    let disk = |s: &Source| {
+        let id = &ids[&s.path];
+        let name = if id.wwn.is_empty() { s.path.display().to_string() } else { id.wwns() };
+        let pvid = match &s.content {
+            Content::Pv(r) => hex(&r.pvid),
+            _ => String::new(),
+        };
+        json!([name, pvid, s.offset, s.dev.size()])
+    };
+    let groups: Vec<Value> =
+        groups.iter().map(|(g, d)| json!([g, d.iter().map(disk).collect::<Vec<_>>()])).collect();
+    json!([
+        env!("CARGO_PKG_VERSION"),
+        groups,
+        [want.pii, want.hunt, want.raw, want.package],
+        want.images.as_ref().map(|p| std::path::absolute(p).unwrap_or(p.clone()).display().to_string()),
+        settings
+    ])
+}
+
+/// Everything was done before: only make sure that the disks are mounted.
+fn show_finished(
+    run: &Run,
+    done: &str,
+    groups: BTreeMap<String, Vec<Source>>,
+    out: &mut Report,
+) -> Result<()> {
+    let scratch = run.dir.join(STATE).join("mounts");
+    empty_dir(&scratch)?;
+    let mut failed = 0;
+    for (id, disks) in groups {
+        match mounted_at(&format!("aromnt:{id}"))? {
+            Some(at) => writeln!(out, "still mounted on {}", at.display())?,
+            None => {
+                if let Err(e) = one(&id, disks, &scratch, out) {
+                    writeln!(out, "FAILED: {e:#}")?;
+                    failed += 1;
+                }
+            }
+        }
+    }
+    writeln!(
+        out,
+        "\nNOTHING LEFT TO DO: this was finished at {done} UTC. The report is in {}",
+        run.dir.display()
+    )?;
+    writeln!(out, "To search again and make a new report, add --fresh")?;
+    ensure!(failed == 0, "{failed} volume groups or filesystems could not be mounted");
     Ok(())
+}
+
+/// Empty it if an earlier part of the same run left something there.
+fn empty_dir(p: &Path) -> Result<()> {
+    if p.exists() {
+        fs::remove_dir_all(p).with_context(|| format!("emptying {}", p.display()))?;
+    }
+    fs::create_dir(p).with_context(|| format!("creating {}", p.display()))
 }
 
 /// Everything in the report directory, the manifest of the images, and a guide to it all.
@@ -283,6 +421,7 @@ fn pack(
     targets: &[Target],
     images: &[Image],
     now: &str,
+    again: bool,
 ) -> Result<package::Packed> {
     let guide = dir.join("AGENTS.md");
     fs::write(&guide, agents_md(ids, targets, images, now))?;
@@ -293,6 +432,9 @@ fn pack(
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let p = e.path();
+            if p == dir.join(STATE) {
+                continue;
+            }
             if e.file_type()?.is_dir() {
                 dirs.push(p);
             } else if p != guide {
@@ -306,7 +448,7 @@ fn pack(
         items.push(Item { from: manifest(&i.path), to: "images/MANIFEST.sha256".into(), sha256: None });
     }
     let top = dir.file_name().context("report directory has no name")?.to_string_lossy().into_owned();
-    package::create(to, &top, &items)
+    package::create(to, &top, &items, again)
 }
 
 fn agents_md(ids: &Ids, targets: &[Target], images: &[Image], now: &str) -> String {
@@ -369,32 +511,41 @@ fn agents_md(ids: &Ids, targets: &[Target], images: &[Image], now: &str) -> Stri
     s
 }
 
-/// Choose a file for each disk, and check now what would otherwise fail hours later.
+/// Choose a file for each disk, and find what earlier runs have done.
 fn plan_images<'a>(
     disks: impl Iterator<Item = &'a Source>,
     dir: &Path,
+    ids: &Ids,
     out: &mut Report,
-) -> Result<Vec<(PathBuf, PathBuf)>> {
+) -> Result<Vec<(PathBuf, PathBuf, Plan)>> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let dir = dir.canonicalize()?;
-    let (mut plan, mut need, mut sizes) = (vec![], 0, String::new());
+    let (mut plan, mut need, mut lines) = (vec![], 0, String::new());
+    let mut taken = BTreeSet::new();
     for s in disks {
-        let name = s.path.file_name().context("disk has no name")?.to_string_lossy().into_owned();
-        let stem = name.trim_end_matches(".xz").trim_end_matches(".img");
-        let to = dir.join(format!("{stem}.img.xz"));
-        for p in ["", ".partial"].map(|x| suffixed(&to, x)) {
-            ensure!(fs::symlink_metadata(&p).is_err(), "{} already exists; not overwriting", p.display());
-        }
-        ensure!(plan.iter().all(|(_, t)| *t != to), "two disks would both be saved as {}", to.display());
         let size = s.offset + s.dev.size();
-        need += size;
-        sizes += &format!("\n    {}: {}", s.path.display(), gib(size));
-        plan.push((s.path.clone(), to));
+        let (to, how) = resume::place(&dir, &manifest(&dir.join("x")), &s.path, &ids[&s.path], size, &taken)?;
+        lines += &format!("\n    {}: {} to {}", s.path.display(), gib(size), to.display());
+        match &how {
+            Plan::Keep(_) => lines += ", which is there already",
+            Plan::Copy(done) => {
+                if *done > 0 {
+                    lines += &format!(", of which {} is there already", gib(*done));
+                }
+                need += size - done;
+                let hashed = aromnt::journal::look(&suffixed(&to, ".resume")).contains_key("before");
+                plan_work(Work::Hash, if hashed { size } else { size * 2 });
+                plan_work(Work::Copy, size - done);
+                plan_work(Work::Verify, done + if *done < size { size } else { 0 });
+            }
+        }
+        taken.insert(to.clone());
+        plan.push((s.path.clone(), to, how));
     }
     let free = fusefs::free_space(&dir)?;
     writeln!(
         out,
-        "\nTO IMAGE: {} before compression; {} has {} free{sizes}",
+        "\nTO IMAGE: {} before compression; {} has {} free{lines}",
         gib(need),
         dir.display(),
         gib(free)
@@ -409,11 +560,7 @@ fn plan_images<'a>(
     Ok(plan)
 }
 
-fn gib(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
-}
-
-fn suffixed(p: &Path, s: &str) -> PathBuf {
+pub fn suffixed(p: &Path, s: &str) -> PathBuf {
     let mut n = p.as_os_str().to_owned();
     n.push(s);
     n.into()
@@ -429,15 +576,30 @@ struct Image {
 }
 
 fn image_one(disk: &Path, to: &Path, id: &DiskId, out: &mut Report) -> Result<Image> {
-    let begun = utc_now();
-    let partial = suffixed(to, ".partial");
-    let before = image::hash(disk, "hashing before imaging:")?;
+    let (partial, notes) = (suffixed(to, ".partial"), suffixed(to, ".resume"));
     // The whole device, even if the AIX disk starts part of the way in.
     let dev = xz::open(disk)?;
+    let old = Journal::open(&notes)?;
+    let mut begun: Vec<String> =
+        old.get("begun").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    // Made by a version that kept no notes.
+    let unknown = old.is_empty() && partial.exists();
+    begun.push(utc_now());
+    old.put("disk", resume::describe(disk, id, dev.size()));
+    old.put("begun", json!(begun));
+    let before = match old.get("before").and_then(|v| Some((v[0].as_str()?.to_string(), v[1].as_bool()?))) {
+        Some(b) => b,
+        None => {
+            let h = image::hash(disk, "hashing before imaging:")?;
+            let b = (h.sha256, h.bad.is_empty());
+            old.put("before", json!(b));
+            b
+        }
+    };
+    old.sync()?;
     let c = image::copy(&*dev, &partial, &disk.display().to_string())?;
     let after = image::hash(disk, "hashing after imaging:")?;
-    fs::rename(&partial, to)?;
-    let same = before.sha256 == c.sha256 && after.sha256 == c.sha256;
+    let same = before.0 == c.sha256 && after.sha256 == c.sha256;
     let name = to.file_name().context("image has no name")?.to_string_lossy();
 
     let mut info = format!("{name}: all of {}\n", disk.display());
@@ -445,8 +607,16 @@ fn image_one(disk: &Path, to: &Path, id: &DiskId, out: &mut Report) -> Result<Im
         info += &format!("    {l}\n");
     }
     info += &format!("    size: {} bytes, compressed to {}\n", dev.size(), c.packed);
-    info += &format!("    imaged: {begun} to {} UTC\n", utc_now());
-    info += &format!("    SHA-256 of disk before: {}\n", before.sha256);
+    info += &format!("    imaged: {} to {} UTC\n", begun[0], utc_now());
+    if begun.len() > 1 {
+        info += &format!("    stopped, and continued at: {} UTC\n", begun[1..].join(", "));
+    }
+    if unknown {
+        info +=
+            "    An earlier version of aromnt began this image. Its hash from before that is not known;\n";
+        info += "    the one below is from before this version went on with it\n";
+    }
+    info += &format!("    SHA-256 of disk before: {}\n", before.0);
     info += &format!("    SHA-256 of image:       {} (uncompressed; unpacked again and checked)\n", c.sha256);
     info += &format!("    SHA-256 of disk after:  {}\n", after.sha256);
     info += if same {
@@ -464,15 +634,21 @@ fn image_one(disk: &Path, to: &Path, id: &DiskId, out: &mut Report) -> Result<Im
     out.write_all(info.as_bytes())?;
     // sha256sum -c checks the files and passes over the comments.
     let comments: String = info.lines().map(|l| format!("# {l}\n")).collect();
-    let mut f = OpenOptions::new().append(true).create(true).mode(0o600).open(manifest(to))?;
-    writeln!(f, "{comments}{}  {name}", c.packed_sha256)?;
-    f.sync_all()?;
+    let list = manifest(to);
+    // It is there if this was stopped at the very end.
+    if !resume::listed(&list, &name) {
+        let mut f = OpenOptions::new().append(true).create(true).mode(0o600).open(&list)?;
+        f.write_all(format!("{comments}{}  {name}\n", c.packed_sha256).as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&partial, to)?;
+    let _ = fs::remove_file(&notes);
     Ok(Image {
         disk: disk.into(),
         path: to.into(),
         sha256: c.sha256,
         packed_sha256: c.packed_sha256,
-        clean: same && c.bad.is_empty() && before.bad.is_empty() && after.bad.is_empty(),
+        clean: same && c.bad.is_empty() && before.1 && after.bad.is_empty(),
     })
 }
 
@@ -486,7 +662,7 @@ fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Kep
     let shown: Vec<String> = disks.iter().map(|d| d.path.display().to_string()).collect();
     writeln!(out, "\n{}", shown.join(" "))?;
     let mut set = Set::from_sources(disks, &Options::default())?;
-    eprintln!("searching for deleted files; this reads every inode and can take a while");
+    say("searching for deleted files; this reads every inode and can take a while");
     set.find_deleted();
 
     let source = format!("aromnt:{id}");
@@ -499,7 +675,7 @@ fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Kep
     let name = at.file_name().context("mount point has no name")?.to_string_lossy().into_owned();
     let sub = dir.join(&name);
     let keep = |set, at| Kept { name, id: id.into(), set, at };
-    fs::create_dir(&sub)?;
+    empty_dir(&sub)?;
     for v in set.volumes.iter().filter(|v| !v.deleted.is_empty()) {
         let p = sub.join(format!("deleted-{}.txt", v.name));
         let mut f = std::io::BufWriter::new(File::create(&p)?);

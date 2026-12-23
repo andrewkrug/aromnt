@@ -741,7 +741,7 @@ impl<'a> System<'a> {
                 .push("system programs against the AIX signature database: NOT CHECKED (no tsd.dat)".into());
             return;
         }
-        eprintln!("checking system programs against the AIX signature database");
+        crate::progress::say("checking system programs against the AIX signature database");
         let (mut same, mut skipped, mut found) = (0, 0, vec![]);
         for (p, size, hash) in db {
             let Some(e) = self.get(&p).filter(|e| e.attr.mode & S_IFMT == S_IFREG) else { continue };
@@ -953,7 +953,7 @@ fn systems<'a>(targets: &'a [Target<'a>]) -> Vec<(String, Mounts<'a>)> {
 pub fn hunt(targets: &[Target]) -> Outcome {
     let mut out = Outcome::default();
     for (name, mounts) in systems(targets) {
-        eprintln!("looking for signs of tampering: {name}");
+        crate::progress::say(&format!("looking for signs of tampering: {name}"));
         let mut s = load(targets, &mounts);
         if s.get("/etc/passwd").is_some() {
             s.accounts();

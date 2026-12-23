@@ -42,7 +42,7 @@ fn unescape(b: &[u8]) -> OsString {
 }
 
 /// Programs with something open below `at`.
-fn users(at: &Path) -> Vec<String> {
+pub fn users(at: &Path) -> Vec<String> {
     let mut out = vec![];
     for p in fs::read_dir("/proc").into_iter().flatten().flatten() {
         let name = p.file_name();

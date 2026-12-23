@@ -338,8 +338,36 @@ fn images_are_exact_and_record_unreadable_areas() {
     assert!(
         h.read_vec(0, 100).is_err() && h.read_vec(8 << 20, 100).unwrap() == data[8 << 20..(8 << 20) + 100]
     );
-    // Never overwrites.
-    assert!(aromnt::image::copy(&Mem(data.clone()), &out, "test").is_err());
+    // Again: nothing to add. Another disk's image is never touched.
+    let whole = std::fs::read(&out).unwrap();
+    assert_eq!(aromnt::image::copy(&Mem(data.clone()), &out, "test").unwrap().sha256, c.sha256);
+    assert!(aromnt::image::copy(&Mem(pattern(7, data.len())), &out, "test").is_err());
+    assert!(std::fs::read(&out).unwrap() == whole);
+    // Stopped anywhere, it goes on to the same file. The last block of 4 MiB ends at `at`.
+    let part = t.0.join("part");
+    let b1 = aromnt::xz::XzDev::whole(std::fs::File::open(&out).unwrap(), &out).unwrap();
+    let at = b1.packed_len(12 << 20) as usize;
+    let mut hole = whole.clone();
+    hole[at - 200..].fill(0);
+    let mut torn = whole[..at].to_vec();
+    torn[at - 500] ^= 1;
+    for (n, left) in [
+        &whole[..0],
+        &whole[..99],
+        &whole[..at],
+        &whole[..at + 5000],
+        &whole[..whole.len() - 1],
+        &hole,
+        &torn,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&part, left).unwrap();
+        let r = aromnt::image::copy(&Mem(data.clone()), &part, "test").unwrap();
+        assert!((&r.sha256, &r.packed_sha256, r.packed) == (&c.sha256, &c.packed_sha256, c.packed), "{n}");
+        assert!(std::fs::read(&part).unwrap() == whole, "{n}");
+    }
 
     // Unreadable across a chunk boundary: one area, rounded out to 4 KiB.
     let edge = 8u64 << 20;
@@ -366,7 +394,7 @@ fn personal_data_is_found_and_attributed() {
         hash_url: None,
         hash_header: None,
     };
-    let mut o = pii::scan(&targets, &cfg);
+    let mut o = pii::scan(&targets, &cfg, &aromnt::journal::Journal::none());
     let of = |path: &[u8]| -> Vec<&pii::Finding> { o.findings.iter().filter(|f| f.path == path).collect() };
     let live = of(b"/hello");
     let kinds = |f: &[&pii::Finding]| f.iter().map(|f| f.label[..3].to_string()).collect::<Vec<_>>();
@@ -380,7 +408,7 @@ fn personal_data_is_found_and_attributed() {
     assert_eq!(o.findings.len(), 4);
 
     // Outside files: hd3 has no filesystem, and hd2's deleted file is in free space.
-    let r = raw::scan(&targets, 3, true, true);
+    let r = raw::scan(&targets, 3, true, true, &aromnt::journal::Journal::none());
     let at = |v: &str, l: &str| r.findings.iter().find(|f| f.volume == v && f.label.starts_with(l));
     let f = at("hd3", "A1").unwrap();
     assert!(f.path == raw::WHOLE.as_bytes() && f.matches == 1 && f.disks.iter().eq([&p[0]]), "{f:?}");
@@ -410,9 +438,9 @@ fn personal_data_is_found_and_attributed() {
     let items = [(&p[0], "images/a.img"), (&dir.join("findings.tsv"), "report/findings.tsv")]
         .map(|(f, to)| package::Item { from: f.clone(), to: to.into(), sha256: None });
     let xz = t.0.join("out.tar.xz");
-    let packed = package::create(&xz, "case", &items).unwrap();
+    let packed = package::create(&xz, "case", &items, false).unwrap();
     assert!(packed.size < packed.unpacked / 5, "{} of {}", packed.size, packed.unpacked);
-    assert!(package::create(&xz, "case", &items).is_err());
+    assert!(package::create(&xz, "case", &items, false).is_err());
     let r = lzma_rust2::XzReader::new(std::fs::File::open(&xz).unwrap(), true);
     let mut names = vec![];
     for e in tar::Archive::new(r).entries().unwrap() {

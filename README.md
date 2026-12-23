@@ -3,7 +3,11 @@
 Mounts AIX disks read-only on Linux: AIX LVM, JFS2 and JFS (JFS1). It is one static
 binary that needs only the kernel's `fuse` module, so it can be copied to any RHEL box.
 
-> **Experimental.** aromnt has not yet been validated against a real AIX disk. Do not rely
+> **Known problem.** On the first real AIX disks it was tried on, LVM and `--image` worked, but the
+> JFS2 filesystems were reported as UNREADABLE, so only `_raw` could be used. If you see this, please
+> send the output of `scripts/jfs2-probe.sh`, which only reads. It shows file names from the root directory.
+>
+> **Experimental.** The filesystem code has not been validated against a real AIX disk. Do not rely
 > on it as evidence until you have checked it yourself: see [docs/VALIDATION.md](docs/VALIDATION.md).
 > Reports from real disks, good or bad, are the most useful contribution you can make.
 
@@ -58,6 +62,22 @@ If something is in use, it says by what. Disks stay read-only.
 
 A kernel read-only flag is not a write blocker: use one if you have it. The report contains
 names and IDs from the disks, so treat it as evidence.
+
+### Stopping, continuing and how long it takes
+
+It can be stopped at any time with Ctrl-C, or by a crash or restart of the system. **Give the same
+command again to go on.** What was searched is not searched again, a half-written image is
+continued, and the report says when it was stopped. After a run that finished, the same command only makes
+sure that the disks are mounted. If the disks, options, scanners or version differ it makes a new
+report; `--fresh` always does. Images are kept in every case: a disk that has one in the `--image`
+directory, by its WWN (or path, if it has none) and samples of the contents, is not copied again.
+
+While it runs it shows how much is done, and when that step and all the rest will be finished:
+
+    imaging and compressing /dev/sdb: 42% of 128.0 GiB, 210 MiB/s, done in about 7 min (at 14:32 CET); everything in about 1 h 5 min (at 15:30 CET), not counting TruffleHog
+
+The first estimate is a guess, and improves with each step. The time that ClamAV, YARA and TruffleHog
+need cannot be known. These lines are also in `run.log` in the report directory.
 
 ### Signs of intrusion, tampering and cover-up
 
@@ -140,9 +160,11 @@ tools, `xz -dc NAME.img.xz > NAME.img` gives the plain image, and its SHA-256 is
 
 How far a disk compresses is not known beforehand, so if the full size of the disks might not fit, you
 get a warning. If space does run out, that image fails and is left as `.partial`. A disk seen by several
-paths is copied once, if the paths have the same WWN. Nothing is overwritten. If the hashes differ, or areas cannot be read, the report says so and
+paths is copied once, if the paths have the same WWN. Nothing is overwritten: if the name is taken by
+another disk's image, `-2` is added. If the hashes differ, or areas cannot be read, the report says so and
 the exit status is not 0. Unreadable areas are zeros in the image and are listed in
-`MANIFEST.sha256`. An image called `.partial` was not finished: delete it and run again. For a disk that is failing,
+`MANIFEST.sha256`. An image called `.partial` was not finished: run the same command again and it goes on,
+also with one that version 0.8.0 began. Keep the `.resume` file beside it until then. For a disk that is failing,
 image it first with a tool such as `ddrescue`, then run aromnt on the image.
 
 ### The archive

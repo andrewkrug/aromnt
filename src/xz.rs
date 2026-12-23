@@ -52,7 +52,7 @@ pub fn open(path: &Path) -> Result<Dev> {
     let mut head = [0; 6];
     if f.metadata()?.is_file() && f.read_exact_at(&mut head, 0).is_ok() && head == MAGIC {
         return Ok(Arc::new(
-            XzDev::new(f, path).with_context(|| format!("reading the index of {}", path.display()))?,
+            XzDev::new(f, path, None).with_context(|| format!("reading the index of {}", path.display()))?,
         ));
     }
     Ok(Arc::new(FileDev::open(path)?))
@@ -73,9 +73,46 @@ fn number(b: &mut &[u8]) -> Result<u64> {
 }
 
 impl XzDev {
-    /// Goes through the streams from the last to the first.
-    fn new(f: File, path: &Path) -> Result<Self> {
-        let mut end = f.metadata()?.len();
+    /// The whole blocks of an image that was being written when something stopped that.
+    pub fn unfinished(path: &Path) -> Result<Option<Self>> {
+        const WINDOW: u64 = 1 << 20;
+        let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let size = f.metadata()?.len();
+        let mut end = size;
+        // A stream ends with "YZ", and then the next one starts or the file ends.
+        while end > 0 {
+            let from = end.saturating_sub(WINDOW);
+            let mut b = vec![0; ((end + 6).min(size) - from) as usize];
+            f.read_exact_at(&mut b, from)?;
+            for i in (2..=(end - from) as usize).rev() {
+                let next = &b[i..];
+                if b[i - 2..i] == *b"YZ" && (from + i as u64 == size || next.starts_with(&MAGIC)) {
+                    if let Ok(d) = Self::new(f.try_clone()?, path, Some(from + i as u64)) {
+                        return Ok(Some(d));
+                    }
+                }
+            }
+            if from == 0 {
+                break;
+            }
+            end = from + 1;
+        }
+        Ok(None)
+    }
+
+    /// A complete image.
+    pub fn whole(f: File, path: &Path) -> Result<Self> {
+        Self::new(f, path, None)
+    }
+
+    /// Size in the file of the blocks before `at`.
+    pub fn packed_len(&self, at: u64) -> u64 {
+        self.blocks.iter().take_while(|b| b.at < at).map(|b| b.file_len).sum()
+    }
+
+    /// Goes through the streams from the last, which ends at `end`, to the first.
+    fn new(f: File, path: &Path, end: Option<u64>) -> Result<Self> {
+        let mut end = end.unwrap_or(f.metadata()?.len());
         let (mut blocks, mut size) = (vec![], 0u64);
         while end > 0 {
             // Footer, and an index for one block, which is at most 24 bytes here.

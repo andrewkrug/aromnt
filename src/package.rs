@@ -1,5 +1,6 @@
 //! One compressed archive (.tar.xz) of the results, to hand over.
 
+use crate::progress::{Progress, Work};
 use anyhow::{ensure, Context, Result};
 use lzma_rust2::{XzOptions, XzWriterMt};
 use sha2::{Digest, Sha256};
@@ -8,7 +9,6 @@ use std::io::{Read, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 pub struct Item {
     pub from: PathBuf,
@@ -46,27 +46,14 @@ impl<W: Write> Write for Hashing<W> {
 struct Source<'a> {
     f: File,
     hash: Sha256,
-    done: &'a mut u64,
-    total: u64,
-    start: Instant,
-    last: &'a mut Instant,
+    progress: &'a Progress,
 }
 
 impl Read for Source<'_> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         let n = self.f.read(b)?;
         self.hash.update(&b[..n]);
-        *self.done += n as u64;
-        if self.last.elapsed() >= Duration::from_secs(5) {
-            *self.last = Instant::now();
-            let secs = self.start.elapsed().as_secs().max(1);
-            eprintln!(
-                "compressing: {}% of {} MiB, {} MiB/s",
-                *self.done as u128 * 100 / self.total.max(1) as u128,
-                self.total >> 20,
-                (*self.done >> 20) / secs
-            );
-        }
+        self.progress.add(n as u64);
         Ok(n)
     }
 }
@@ -87,12 +74,21 @@ fn available_memory() -> u64 {
 }
 
 /// Write `items` under the directory `top`, with a MANIFEST.sha256 of all of them.
-/// The file appears under its name only when it is complete.
-pub fn create(to: &Path, top: &str, items: &[Item]) -> Result<Packed> {
+/// The file appears under its name only when it is complete. With `again`, it replaces one that
+/// an earlier part of the same run made.
+pub fn create(to: &Path, top: &str, items: &[Item], again: bool) -> Result<Packed> {
     let mut partial = to.as_os_str().to_owned();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
-    ensure!(std::fs::symlink_metadata(to).is_err(), "{} already exists; not overwriting", to.display());
+    if again {
+        // What was being written when that was stopped.
+        let _ = std::fs::remove_file(&partial);
+    }
+    ensure!(
+        again || std::fs::symlink_metadata(to).is_err(),
+        "{} already exists; not overwriting",
+        to.display()
+    );
     let f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -130,12 +126,12 @@ pub fn create(to: &Path, top: &str, items: &[Item]) -> Result<Packed> {
         h.set_entry_type(tar::EntryType::Regular);
         h
     };
-    let (mut done, mut last, start) = (0, Instant::now(), Instant::now());
+    let progress = Progress::new("compressing the results".into(), Work::Pack, total, 0);
     let mut manifest = String::new();
     for i in items {
         let f = File::open(&i.from).with_context(|| i.from.display().to_string())?;
         let size = f.metadata()?.len();
-        let mut s = Source { f, hash: Sha256::new(), done: &mut done, total, start, last: &mut last };
+        let mut s = Source { f, hash: Sha256::new(), progress: &progress };
         tar.append_data(&mut header(size), format!("{top}/{}", i.to), &mut s)
             .with_context(|| format!("adding {} to {}", i.from.display(), partial.display()))?;
         let sum = crate::lvm::hex(&s.hash.finalize());

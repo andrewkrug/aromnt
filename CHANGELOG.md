@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0 (2026-12-23)
+
+- `--easy` can be stopped and goes on when the same command is given again: searches from where they
+  were, and images from the last complete block, also those that 0.8.0 began. After a
+  finished run it does nothing but mount. `--fresh` makes a new report
+- `--image` keeps images that are already there instead of refusing to start
+- Progress lines show when the step and everything after it will be done, and are kept in `run.log`
+- If filesystems cannot be read, the report says so prominently and the exit status is not 0
+- Checking an image after it was made uses all processors
+- `scripts/jfs2-probe.sh` shows the JFS2 structures of a real disk. **Known problem:** JFS2 filesystems of
+  real disks can be reported as UNREADABLE; this is being worked on
+
 ## 0.8.0 (2026-12-23)
 
 - **Changed:** `--image` compresses while it copies, to `NAME.img.xz`. aromnt mounts these as they are,

@@ -5,16 +5,18 @@
 
 use crate::dev::ReadAt;
 use crate::hunt::{self, Level, Sign};
+use crate::journal::Journal;
 use crate::pii::{self, Finding, Target};
 use crate::pii_report::{disk_line, Ids};
+use crate::progress::{say, Progress, Work};
 use crate::volumes::Volume;
 use anyhow::Result;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 /// Shown as the path of something found in a volume without a filesystem.
 pub const WHOLE: &str = "(the volume itself)";
@@ -70,6 +72,28 @@ struct Hits {
     /// (offset, command, line)
     commands: Vec<(u64, usize, Vec<u8>)>,
     unreadable: u64,
+}
+
+impl Hits {
+    fn save(&self) -> Value {
+        json!([self.data.iter().collect::<Vec<_>>(), self.commands, self.unreadable])
+    }
+    fn load(v: &Value) -> Option<Self> {
+        let pairs = |v: &Value| -> Option<Vec<(u64, u64)>> {
+            v.as_array()?.iter().map(|p| Some((p[0].as_u64()?, p[1].as_u64()?))).collect()
+        };
+        let data = v[0].as_array()?.iter();
+        let data = data.map(|d| Some((d[0].as_u64()? as usize, (d[1][0].as_u64()?, pairs(&d[1][1])?))));
+        let commands = v[1].as_array()?.iter().map(|c| {
+            let text = c[2].as_array()?.iter().map(|b| Some(b.as_u64()? as u8)).collect::<Option<_>>()?;
+            Some((c[0].as_u64()?, c[1].as_u64()? as usize, text))
+        });
+        Some(Self {
+            data: data.collect::<Option<_>>()?,
+            commands: commands.collect::<Option<_>>()?,
+            unreadable: v[2].as_u64()?,
+        })
+    }
 }
 
 /// What lies between `used`, which is sorted here, up to `size`.
@@ -142,9 +166,14 @@ fn areas<'a>(targets: &'a [Target], notes: &mut Vec<String>) -> Vec<Area<'a>> {
     out
 }
 
-pub fn scan(targets: &[Target], jobs: usize, data: bool, commands: bool) -> Outcome {
+/// How much there is to search, roughly: free space is not known yet.
+pub fn amount(targets: &[Target]) -> u64 {
+    targets.iter().flat_map(|t| &t.set.volumes).map(|v| v.dev.size()).sum()
+}
+
+pub fn scan(targets: &[Target], jobs: usize, data: bool, commands: bool, journal: &Journal) -> Outcome {
     let mut out = Outcome::default();
-    eprintln!("finding space that no live file uses");
+    say("finding space that no live file uses");
     let areas = areas(targets, &mut out.notes);
     let rules: Vec<_> = pii::rules().into_iter().filter(|r| data && r.reads_contents()).collect();
     // The rest are ordinary words in programs and manuals.
@@ -195,25 +224,34 @@ pub fn scan(targets: &[Target], jobs: usize, data: bool, commands: bool) -> Outc
         h
     };
 
-    let (next, done) = (AtomicUsize::new(0), AtomicU64::new(0));
-    let (all, last) = (Mutex::new(vec![]), Mutex::new(Instant::now()));
+    let mut all = vec![];
+    let mut before = 0;
+    pieces.retain(|&(n, from, at, end)| {
+        let Some(h) = journal.get(&format!("{n}:{from}:{at}")).and_then(Hits::load) else { return true };
+        all.push((n, at, h));
+        before += (end - at).min(PIECE);
+        false
+    });
+    if before > 0 {
+        say(&format!("raw scan: {} MiB were searched by an earlier run", before >> 20));
+    }
+    let progress = Progress::new("raw scan".into(), Work::Raw, total, before);
+    let (next, all) = (AtomicUsize::new(0), Mutex::new(all));
     std::thread::scope(|s| {
         for _ in 0..jobs {
             s.spawn(|| {
                 while let Some(p) = pieces.get(next.fetch_add(1, Relaxed)) {
                     let h = examine(p);
-                    all.lock().unwrap().push((p.0, p.2, h));
-                    let n = (p.3 - p.2).min(PIECE);
-                    let n = done.fetch_add(n, Relaxed) + n;
-                    let mut l = last.lock().unwrap();
-                    if l.elapsed() >= Duration::from_secs(5) {
-                        *l = Instant::now();
-                        eprintln!("raw scan: {} of {} MiB", n >> 20, total >> 20);
+                    if h.unreadable == 0 {
+                        journal.put(&format!("{}:{}:{}", p.0, p.1, p.2), h.save());
                     }
+                    all.lock().unwrap().push((p.0, p.2, h));
+                    progress.add((p.3 - p.2).min(PIECE));
                 }
             });
         }
     });
+    drop(progress);
     let mut all = all.into_inner().unwrap();
     all.sort_by_key(|h| (h.0, h.1));
 

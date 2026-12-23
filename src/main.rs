@@ -10,6 +10,8 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 mod easy;
 #[cfg(target_os = "linux")]
+mod resume;
+#[cfg(target_os = "linux")]
 mod unmount;
 
 /// Read-only access to AIX disks (LVM, JFS, JFS2) for forensic analysis.
@@ -44,6 +46,10 @@ struct Cli {
     /// With --easy: do not make the compressed archive (.tar.xz) of the results
     #[arg(long, requires = "easy")]
     no_package: bool,
+    /// With --easy: start a new report. Otherwise the same command goes on with a run that was
+    /// stopped, and leaves a finished one as it is. Images are never made twice
+    #[arg(long, requires = "easy")]
+    fresh: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -220,11 +226,21 @@ fn run() -> Result<()> {
                 hunt: !cli.no_hunt,
                 raw: !cli.no_raw,
                 package: !cli.no_package,
+                fresh: cli.fresh,
             },
         );
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (disks, cli.output, cli.image, cli.no_pii, cli.no_hunt, cli.no_raw, cli.no_package);
+            let _ = (
+                disks,
+                cli.output,
+                cli.image,
+                cli.no_pii,
+                cli.no_hunt,
+                cli.no_raw,
+                cli.no_package,
+                cli.fresh,
+            );
             bail!("--easy is only supported on Linux");
         }
     }

@@ -3,12 +3,12 @@
 use crate::deleted::{self, Deleted};
 use crate::dev::{Dev, ReadAt, Slice};
 use crate::fs::Fs;
+use crate::progress::{Progress, Work};
 use crate::xz;
 use crate::{jfs1, jfs2, lvm};
 use anyhow::{ensure, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 pub struct Volume {
     pub name: String,
@@ -126,18 +126,10 @@ fn search(dev: &Dev, shown: &str, want_pv: bool) -> Hits {
     let mut hits = Hits::default();
     hits.notes.push(format!("{shown}: searched {} MiB for AIX signatures", dev.size() >> 20));
     let (mut pos, mut bad, mut labels) = (0, 0u64, 0);
-    let (start, mut shown_at) = (Instant::now(), Instant::now());
+    let progress = Progress::new(format!("searching {shown}"), Work::Hash, dev.size(), 0);
     while pos < dev.size() {
-        if shown_at.elapsed() >= Duration::from_secs(5) {
-            shown_at = Instant::now();
-            eprintln!(
-                "searching {shown}: {}% of {} GiB, {} MiB/s",
-                pos * 100 / dev.size(),
-                dev.size() >> 30,
-                (pos >> 20) / start.elapsed().as_secs().max(1)
-            );
-        }
         let len = CHUNK.min(dev.size() - pos);
+        progress.add(len);
         let buf = match dev.read_vec(pos, len as usize) {
             Ok(b) => b,
             Err(_) => {
