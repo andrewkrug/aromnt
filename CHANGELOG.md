@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.1 (2026-12-23)
+
+- **Fixed:** JFS2 filesystems of real disks were UNREADABLE. The layout of the superblock (version 2) and
+  of inodes is now that of a dump of a real one, which is replayed in the tests. Older
+  versions fail on it. Mounting a real one is **not confirmed yet**, and owner and group may be the wrong
+  way round
+- Inode 3 is no longer passed over in searches and timelines, and inodes that were never used no longer
+  keep a filesystem from being read
+- `unreadable-NAME.txt` starts with the reason and what matters most
+- The first characters of a filesystem's mount point are in the report
+
 ## 0.10.0 (2026-12-23)
 
 - `--easy --pii-values` also writes the text that the PII patterns matched, masked (`***-**-1234`), and

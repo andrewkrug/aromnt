@@ -196,10 +196,11 @@ rm /mnt/aix-vg1/keep; rmdir /mnt/aix-vg1
 # A filesystem that cannot be read is a failure, and what is needed to find out why is kept.
 cp "$w/disk0.img" "$w/broken.img"
 at=$(grep -obUa J2FS "$w/broken.img" | head -1 | cut -d: -f1)
-printf '\011' | dd of="$w/broken.img" bs=1 seek=$((at - 32768 + 32 * 4096 + 1024 + 11)) conv=notrunc 2>/dev/null
+printf '\011' | dd of="$w/broken.img" bs=1 seek=$((at - 32768 + 32 * 4096 + 1024 + 7)) conv=notrunc 2>/dev/null
 if "$bin" --easy "$w/broken.img" --output "$w/oa" >"$w/out" 2>&1; then fail "unreadable filesystem ignored"; fi
 grep -q "WARNING: 1 OF [0-9]* FILESYSTEMS COULD NOT BE READ" "$w"/oa/*/report.txt || fail "unreadable filesystem not reported"
 grep -q "^00008000 4a324653" "$w"/oa/*/aix-*/unreadable-hd*.txt || fail "no diagnosis"
+grep -q "^aromnt [0-9.]*: no way found" "$w"/oa/*/aix-*/unreadable-hd*.txt || fail "no reason in the diagnosis"
 "$bin" umount >"$w/out" 2>&1 || fail "unmount broken"
 if "$bin" --easy "$w/other.img" --output "$w/o4" >"$w/out" 2>&1; then fail "accepted a non-AIX disk"; fi
 [ "$(cat "$w"/disk*.img | sha256sum)" = "$before" ] || fail "evidence changed"

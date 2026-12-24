@@ -98,6 +98,7 @@ fn jfs2_finds_where_inode_fields_are() {
     let shifted =
         |d: usize| vec![(0, 4, 0), (4, 4, 4 + d), (8, 4, 8 + d), (12, 4, 12 + d), (16, 104, 16 + d)];
     let layouts = [
+        vec![(0, 120, 0)],
         shifted(4),
         shifted(8),
         shifted(24),
@@ -124,10 +125,58 @@ fn jfs2_finds_where_inode_fields_are() {
     }
     // Nothing is made up when there is no root directory to be found.
     let mut i = jfs2(2048);
-    i.p32(32 * 4096 + 2 * 512 + 8, 9);
+    i.p32(32 * 4096 + 2 * 512 + 4, 9);
     assert!(Jfs2::open(mem(Img(i.0.clone()))).is_err());
     let d = aromnt::jfs2::diagnose(&*mem(i));
-    assert!(d.contains("0000d000 4192531f 00000010 00000010") && d.contains("possible first inodes"), "{d}");
+    assert!(d.contains("0000d000 00000000 00000010 00000001") && d.contains("possible first inodes"), "{d}");
+}
+
+/// The superblock and the inode of the inode map of a real filesystem (superblock version 2), but
+/// for the times and the name, with inodes 2 and 3 as made by us.
+#[test]
+fn captured_aix_superblock_and_inode() {
+    let mut i = Img::new(0x7fe58 * 512 + 0x35 * 4096);
+    let t = NOW as u32;
+    #[rustfmt::skip]
+    let cap: [(usize, &[u32]); 9] = [
+        (0x8000, &[0x4a324653, 2, 0, t, 0, 0, 0x2f686f6d, 0x65000000]),
+        (0x803c, &[0x7fe58, 0x1000, 0xc, 0x200, 9, 3, 0x2000, 0x100, 0]),
+        (0x8060, &[0x400, 0xb, 0x400, 0x1d]),
+        (0x8090, &[0x3500, 0xffcb, 9, 0x32, 1, 0x200]),
+        (0xd000, &[0, 0x10, 1, 1, t, 0, 0x400, 0xb, 0, 0x2000, 0, 2, 0, 0, 1, 0x18000]),
+        (0xd040, &[0, t, 0, 0, 0, t, 0, 0, 0, t, 0, 0, 0, t, 0, 0]),
+        (0xd0f0, &[0x83000003, 0x00120000]),
+        (0xd108, &[0x200, 0x25]),
+        (0x26c00, &[0x400, 0x30]),
+    ];
+    for (at, w) in cap {
+        w.iter().enumerate().for_each(|(n, w)| i.p32(at + n * 4, *w));
+    }
+    let at = 0x30000;
+    for (ino, links) in [(2, 3), (3, 2)] {
+        let a = at + ino * 512;
+        inode2(&mut i, a, 0x30, ino as u32, 0o040755, links, 256, 0);
+        i.p64(a + 224, 2);
+        i.put(a + 240, &[0x83, 0]);
+    }
+    let r = at + 1024 + 224;
+    i.put(r + 17, &[1]);
+    i.put(r + 24, &[1]);
+    i.put(r + 32, &[0, 0, 0, 0, 0, 0, 0, 3, 0xff, 10]);
+    i.put(r + 42, b"lost+found");
+    // What was never used can hold anything.
+    i.put(at + 4 * 512, &pattern(1, 28 * 512));
+    let f = Jfs2::open(mem(i)).unwrap();
+    assert_eq!(f.size(), 0x7fe58 * 512);
+    assert!(f.notes().iter().any(|n| n == "state: clean"), "{:?}", f.notes());
+    assert!(!f.notes().iter().any(|n| n.contains("larger") || n.contains("layout")), "{:?}", f.notes());
+    assert_eq!(f.readdir(2).unwrap(), [DirEnt { name: b"lost+found".to_vec(), ino: 3 }]);
+    let a = f.stat(2).unwrap();
+    assert_eq!((a.mode, a.nlink, a.uid, a.gid, a.size), (0o040755, 3, 201, 1, 256));
+    assert_eq!(a.mtime.sec, NOW as i64 + 2);
+    let mut live = vec![];
+    assert_eq!(f.for_each_inode(&mut |i, _, _| live.push(i)).unwrap(), 0);
+    assert_eq!(live, [2, 3]);
 }
 
 #[test]

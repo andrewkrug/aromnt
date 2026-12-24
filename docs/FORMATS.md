@@ -18,30 +18,35 @@ All integers are big-endian. Confidence: **A** documented by IBM or in IBM-autho
 
 | Fact | Conf. | Source |
 |---|---|---|
-| Superblocks at 0x8000 and 0xF000, magic `J2FS`; size at +8 in 512-byte units | A/B | IBM "Where are the superblocks"; `fsdb` output |
+| Superblocks at 0x8000 and 0xF000, magic `J2FS` | A/B | IBM "Where are the superblocks"; `fsdb` output |
+| Superblock version 2: creation time at +8, first 6 characters of the mount point at +24, 64-bit size in 512-byte units at +56, block size at +64, aggregate inode table's extent at +96 | B | dump of a real one; the size ends exactly where the last extent it names begins |
+| State of the filesystem at +92, 0 for clean | C | order of Linux JFS; seen only as 0 |
 | Aggregate inode table at 0xB000 | B | `fsdb`: `s_ait.address: 11` with 4 KiB blocks |
 | 512-byte inodes; directory root at +224: 64-bit parent, flags at +16, sorted table at +24 | B | hex dump in Xephon *AIX Update* 113 (replayed in tests/images.rs) |
 | Entry: 64-bit inode, next, length, 22 name bytes; continuation slots hold 30 | A/B | same dump; "up to 22 bytes" in AIX 5.1 docs |
 | Extent tree root: `flag 0x83`, `maxentry 18`, as Linux | B | published `fsdb` tree output |
 | Extent descriptor fields, 24-bit length, 8 entries or more in the inode | A | "JFS2 File Space Allocation" |
-| Inode field order through di_mode, inode map page layout, fast symlink at +256 | C | Linux JFS, same ancestor |
+| Inode: 64-bit number at +0, own extent at +24, size at +32, blocks at +40, links at +56, mode at +60, four times from +64 | B | the inode of the inode map in the same dump (replayed in tests/images.rs) |
+| Owner at +48, group at +52 | C | both were 0 there, so it could be the other way round |
+| Inode map page: extents of inodes at +3072 | B | the aggregate inode map's in the same dump names the table's two extents |
+| Fast symlink at +256 | C | Linux JFS, same ancestor |
 | 64-bit seconds plus 32-bit nanoseconds; order atime, ctime, mtime, otime | B/C | field widths from `fsdb`; order and position from Linux JFS |
 
 | Deletion zeroes the link count but keeps size, block count and extents | B | published `fsdb` undelete sessions |
 | Freeing a directory slot overwrites only its first two bytes | B | same Xephon dump: "myfile", inode 33, still legible. Longer, multi-slot names: C |
 
-A real disk (2015, rootvg) had 1 at offset 8 of the inode at 0xD000, where the number 16 was expected (B).
-So the offsets of the fields before the tree root are no longer taken as given. The code tries
+An inode 2 that is a directory and its own parent, and has plausible links, mode and times in this layout, is
+taken as proof of it. Otherwise the code tries
 bit orders, block sizes and positions until one leads from the aggregate inode table over the inode map to
-an inode 2 that is a directory and its own parent, with numbered inodes around it. The other fields are the
+such a directory with numbered inodes around it. The other fields are the
 places where: the mode's type agrees with the tree root; size and block count agree with the extents; the root's link
 count is 2 plus its subdirectories; and four plausible times are in a row. Owner and group are taken to follow
-the link count. What was found is in the notes if it is not the expected layout.
+the link count. What was found is in the notes if it is not the known layout.
 
 Because of the C rows, opening a filesystem checks that the inode map leads to an
 inode 2 that is a directory whose parent is itself, and that its timestamps are plausible. Every inode read must contain its own number. A failed check is
 an error, or for timestamps a prominent note. **Not** covered by any check: the order of
-nlink/uid/gid, and which timestamp is which.
+owner and group, and which timestamp is which.
 
 ## JFS
 

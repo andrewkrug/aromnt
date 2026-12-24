@@ -741,7 +741,9 @@ fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Kep
     empty_dir(&sub)?;
     for v in set.volumes.iter().filter(|v| matches!(v.fs, Some(Err(_))) && jfs2::probe(&*v.dev)) {
         let p = sub.join(format!("unreadable-{}.txt", v.name));
-        fs::write(&p, jfs2::diagnose(&*v.dev))?;
+        let why = v.fs.as_ref().and_then(|f| f.as_ref().err()).map_or(String::new(), |e| format!("{e:#}"));
+        let text = format!("aromnt {}: {why}\n{}", env!("CARGO_PKG_VERSION"), jfs2::diagnose(&*v.dev));
+        fs::write(&p, text)?;
         writeln!(out, "{} is unreadable; its structures, to find out why: {}", v.name, p.display())?;
     }
     for v in set.volumes.iter().filter(|v| !v.deleted.is_empty()) {

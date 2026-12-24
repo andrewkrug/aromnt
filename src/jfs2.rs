@@ -2,7 +2,8 @@
 //!
 //! Shares ancestry with Linux JFS but is big-endian and differs in detail: 64-bit
 //! inode numbers and single-byte names in directory entries, a 64-bit "..", and
-//! 64-bit timestamps. IBM publishes no layout, so anything not directly evidenced
+//! 64-bit timestamps. IBM publishes no layout; that of the superblock and inodes is from a
+//! dump of a real filesystem of superblock version 2, and anything not directly evidenced
 //! (see docs/FORMATS.md) is checked against self-describing metadata on open.
 
 use crate::dev::{be16, be32, be64, Dev, ReadAt};
@@ -41,8 +42,8 @@ enum TimeFmt {
     Unknown,
 }
 
-/// Offsets of the fields of an inode. They are found out for each filesystem, because IBM does
-/// not publish them and they were not the expected ones on real disks.
+/// Offsets of the fields of an inode. If the root directory does not have the known ones, they
+/// are found out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Layout {
     number: usize,
@@ -59,7 +60,21 @@ struct Layout {
     root: usize,
 }
 
-/// The order of Linux JFS, which has the same ancestor.
+/// As on real disks. The order of owner and group is not proven.
+const AIX: Layout = Layout {
+    number: 4, // low half of 64 bits
+    fileset: None,
+    size: 32,
+    nblocks: 40,
+    uid: 48,
+    gid: 52,
+    nlink: 56,
+    mode: 60,
+    time: 64,
+    root: 224,
+};
+
+/// The order of Linux JFS, which has the same ancestor. Where the search starts for others.
 const EXPECTED: Layout = Layout {
     number: 8,
     fileset: Some(4),
@@ -109,8 +124,18 @@ impl Jfs2 {
             ensure!(&sb[..4] == b"J2FS", "no JFS2 superblock");
             notes.push("primary superblock is damaged; using the secondary".into());
         }
-        let size = be64(&sb, 8).checked_mul(512).context("corrupt filesystem size")?;
+        // The block size, its logarithm, the sector size and its logarithm.
+        let block = be32(&sb, 64);
+        let known = (512..=4096).contains(&block)
+            && block.is_power_of_two()
+            && [be32(&sb, 68), be32(&sb, 72), be32(&sb, 76)] == [block.trailing_zeros(), 512, 9];
+        let size =
+            be64(&sb, if known { 56 } else { 8 }).checked_mul(512).context("corrupt filesystem size")?;
         notes.push(format!("superblock version {}", be32(&sb, 4)));
+        let name = sb[24..30].split(|&c| c == 0).next().unwrap_or_default();
+        if known && !name.is_empty() {
+            notes.push(format!("mount point starts with {} (6 characters are kept)", name.escape_ascii()));
+        }
         if size > dev.size() {
             notes.push(format!("filesystem ({size} bytes) is larger than its volume ({})", dev.size()));
         }
@@ -127,7 +152,7 @@ impl Jfs2 {
             imap: FileMap::default(),
             notes: vec![],
         };
-        let inodes = fs.find_root(&sb)?;
+        let (inodes, fields_known) = fs.find_root(&sb, known)?;
         let bsize = fs.bsize;
 
         // l2bsize, l2bfactor, pbsize, l2pbsize sit together in the superblock and
@@ -143,6 +168,7 @@ impl Jfs2 {
             .find(|&o| sb[o..].starts_with(&sig))
             .filter(|&o| be32(&sb, o + 12).is_power_of_two() && be32(&sb, o + 12) >= 8192)
             .map(|o| be32(&sb, o + 20))
+            .or_else(|| known.then(|| be32(&sb, 92)))
             .filter(|s| *s <= 0xf);
         notes.push(match state {
             Some(0) => "state: clean".into(),
@@ -153,26 +179,34 @@ impl Jfs2 {
             None => "state: could not be determined; treat metadata as possibly unreplayed".into(),
         });
 
+        notes.append(&mut fs.notes);
         fs.notes = notes;
-        fs.find_fields(&inodes)?;
+        if fields_known {
+            fs.notes.push("owner and group may be the wrong way round: check with a file you know".into());
+        } else {
+            fs.find_fields(&inodes)?;
+        }
         Ok(fs)
     }
 
     /// Follow the chain from the aggregate inode table over the inode map to the root directory,
-    /// and return the 32 inodes that it is among.
+    /// and return the 32 inodes that it is among, and whether they have the known layout.
     ///
     /// Which bit order, block size and offsets are right is found by trying: a wrong one does not
     /// lead to an inode 2 that is a directory and its own parent, with inodes 3, 4 and so on after it.
-    fn find_root(&mut self, sb: &[u8]) -> Result<Vec<u8>> {
+    fn find_root(&mut self, sb: &[u8], known: bool) -> Result<(Vec<u8>, bool)> {
         let end = AREA.1.min(self.dev.size());
         ensure!(end > AIT + INODE_EXTENT, "volume is too small");
         let area = self.dev.read_vec(AREA.0, (end - AREA.0) as usize)?;
         // The expected places first.
-        let expected = AIT + FILESET_INO * INODE as u64;
+        let block = if known { be32(sb, 64) } else { be32(sb, 16) } as u64;
+        let table = if known { pxd_at(sb, 96, PxdFmt::LenHigh).1.saturating_mul(block) } else { AIT };
+        let table = if (AREA.0..end - INODE_EXTENT).contains(&table) { table } else { AIT };
+        let expected = table + FILESET_INO * INODE as u64;
         let mut slots: Vec<u64> = (AREA.0..end - INODE as u64 + 1).step_by(INODE).collect();
         slots.sort_by_key(|&o| (o != expected, o.abs_diff(expected)));
         let mut sizes = [4096u64, 2048, 1024, 512];
-        sizes.sort_by_key(|&b| b != be32(sb, 16) as u64);
+        sizes.sort_by_key(|&b| b != block);
         let roots = std::iter::once(EXPECTED.root).chain((64..=INODE - 64).step_by(8));
         let roots: Vec<usize> = roots.collect();
         for slot in slots {
@@ -201,7 +235,7 @@ impl Jfs2 {
     }
 
     /// Look in the first pages of a possible inode map for the extent with the root directory.
-    fn root_in_map(&mut self) -> Option<Vec<u8>> {
+    fn root_in_map(&mut self) -> Option<(Vec<u8>, bool)> {
         for page in [1, 0, 2, 3] {
             let Ok(iag) = self.imap.read(&*self.dev, page * PAGE as u64, PAGE) else { continue };
             if iag.len() < PAGE {
@@ -218,9 +252,13 @@ impl Jfs2 {
                 if be64(r, t) != ROOT_INO || r[t + 16] & BT_ROOT == 0 {
                     continue;
                 }
+                if is_aix_root(r) {
+                    (self.at, self.time, self.inoext, self.first_iag) = (AIX, TimeFmt::T64, o, page);
+                    return Some((ext, true));
+                }
                 if let Some(n) = number_field(&ext, t) {
                     (self.at.number, self.inoext, self.first_iag) = (n, o, page);
-                    return Some(ext);
+                    return Some((ext, false));
                 }
             }
         }
@@ -241,7 +279,7 @@ impl Jfs2 {
             let Ok(ext) = self.page(addr, INODE_EXTENT as usize) else { continue };
             let live = ext.chunks(INODE).enumerate().filter(|(n, i)| {
                 let ino = x * 32 + n;
-                (ino == ROOT_INO as usize || ino > 3) && be32(i, number) as usize == ino
+                ino >= ROOT_INO as usize && be32(i, number) as usize == ino
             });
             all.extend(live.map(|(_, i)| i.to_vec()));
         }
@@ -355,8 +393,6 @@ impl Jfs2 {
             unsure.push("owner and group");
         }
 
-        // 1990 to 2100
-        let good = |t: &Time| t.nsec < 1_000_000_000 && (631_152_000..4_102_444_800).contains(&t.sec);
         let time = [TimeFmt::T64, TimeFmt::T32].into_iter().find_map(|f| {
             let len = if f == TimeFmt::T64 { 64 } else { 32 };
             let mut best = (0, None);
@@ -364,7 +400,7 @@ impl Jfs2 {
                 if o + len > root {
                     continue;
                 }
-                let set = |i: &[u8]| (0..4).filter(|&n| good(&time_at(i, o, n, f))).count();
+                let set = |i: &[u8]| (0..4).filter(|&n| plausible(&time_at(i, o, n, f))).count();
                 let zero = (0..4).filter(|&n| time_at(dir, o, n, f).sec == 0).count();
                 // Of all places that fit, the one where most are set: one next to it has fewer.
                 let n: usize = all.iter().take(200).map(|i| set(i)).sum();
@@ -573,11 +609,29 @@ fn stale_entry(p: &[u8], s: usize, used: &[bool]) -> Option<DirEnt> {
     (ino != 0 && plausible_name(&name)).then_some(DirEnt { name, ino })
 }
 
+/// Set, and between 1990 and 2100.
+fn plausible(t: &Time) -> bool {
+    t.nsec < 1_000_000_000 && (631_152_000..4_102_444_800).contains(&t.sec)
+}
+
+/// Whether this inode is the root directory in the known layout. That it is a directory and its
+/// own parent is one thing; number, type, links and times must fit too. Other inodes are not
+/// asked: there may be none, and those never used can hold anything.
+fn is_aix_root(i: &[u8]) -> bool {
+    let times = (0..4).map(|n| time_at(i, AIX.time, n, TimeFmt::T64));
+    be64(i, 0) == ROOT_INO
+        && be32(i, AIX.mode) & S_IFMT == S_IFDIR
+        && (2..=0xffff).contains(&be32(i, AIX.nlink))
+        && be64(i, AIX.root) == ROOT_INO
+        && times.clone().all(|t| t.sec == 0 || plausible(&t))
+        && times.filter(plausible).count() >= 2
+}
+
 /// Offset at which each of 32 inodes has its number. Those never used can hold anything.
 fn number_field(ext: &[u8], root: usize) -> Option<usize> {
     std::iter::once(EXPECTED.number).chain((0..root - 3).step_by(4)).find(|&o| {
         let n = |k: usize| be32(ext, k * INODE + o) as usize;
-        let used: Vec<usize> = (4..32).filter(|k| ext[k * INODE..][..root].iter().any(|&b| b != 0)).collect();
+        let used: Vec<usize> = (3..32).filter(|k| ext[k * INODE..][..root].iter().any(|&b| b != 0)).collect();
         n(ROOT_INO as usize) == ROOT_INO as usize
             && !used.is_empty()
             && used.iter().filter(|&&k| n(k) == k).count() * 4 >= used.len() * 3
@@ -601,18 +655,22 @@ pub fn diagnose(dev: &dyn ReadAt) -> String {
     dump("superblock", SUPER1, 256);
     let expected = AIT + FILESET_INO * INODE as u64;
     dump("expected inode of the inode map", expected, INODE);
+    // Where the maps would be, by their addresses in 4 KiB blocks. The expected one first.
     let mut maps = vec![];
-    for at in (AREA.0..AREA.1).step_by(INODE) {
-        dump("possible inode", at, 128);
-        // Extents of what could be a map: their addresses, in 4 KiB blocks.
+    let mut slots: Vec<u64> = (AREA.0..AREA.1).step_by(INODE).collect();
+    slots.sort_by_key(|&at| (at != expected, at));
+    for &at in &slots {
         let Ok(i) = dev.read_vec(at, INODE) else { continue };
         if i[EXPECTED.root + 16] & BT_ROOT != 0 {
-            maps.extend([44, 60].map(|o| be32(&i, EXPECTED.root + o) as u64 * PAGE as u64));
+            for o in [44, 60] {
+                let m = be32(&i, EXPECTED.root + o) as u64 * PAGE as u64;
+                if m != 0 && !maps.contains(&m) {
+                    maps.push(m);
+                }
+            }
         }
     }
-    maps.sort_unstable();
-    maps.dedup();
-    for m in maps.into_iter().filter(|&m| m != 0).take(12) {
+    for m in maps.into_iter().take(12) {
         for p in [m, m + PAGE as u64] {
             dump("possible inode map page", p, 128);
             dump("its extents", p + 3072, 64);
@@ -623,6 +681,10 @@ pub fn diagnose(dev: &dyn ReadAt) -> String {
                 }
             }
         }
+    }
+    // Long, and seldom of use.
+    for at in slots {
+        dump("possible inode", at, 128);
     }
     out
 }
@@ -733,8 +795,8 @@ impl Fs for Jfs2 {
                 for (n, i) in ext.chunks(INODE).enumerate() {
                     let ino = iag * 4096 + x * 32 + n as u64;
                     let mode = be32(i, self.at.mode) & 0xffff;
-                    // 0, 1 and 3 are reserved.
-                    if (ino == ROOT_INO || ino > 3)
+                    // 0 and 1 are reserved.
+                    if ino >= ROOT_INO
                         && be32(i, self.at.number) == ino as u32
                         && self.at.fileset.is_none_or(|o| be32(i, o) as u64 == FILESET_INO)
                         && mode & S_IFMT != 0

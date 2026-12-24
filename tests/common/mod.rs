@@ -62,6 +62,8 @@ fn xroot(i: &mut Img, at: usize, flag: u8, xads: &[(u8, u32, u32, u32)]) {
     }
 }
 
+const NLINK: usize = 56;
+
 pub fn inode2(
     i: &mut Img,
     at: usize,
@@ -72,33 +74,42 @@ pub fn inode2(
     size: u64,
     nblk: u64,
 ) {
-    i.p32(at, 0x4192531f);
-    i.p32(at + 4, 16);
-    i.p32(at + 8, ino);
+    i.p64(at, ino as u64);
+    i.p32(at + 8, 1);
     i.p32(at + 12, 7);
-    pxd(i, at + 16, 4, fileset_ext);
-    i.p64(at + 24, size);
-    i.p64(at + 32, nblk);
-    i.p32(at + 40, nlink);
-    i.p32(at + 44, 201);
-    i.p32(at + 48, 1);
-    i.p32(at + 52, mode);
+    i.p32(at + 16, 0x4192531f);
+    pxd(i, at + 24, 4, fileset_ext);
+    i.p64(at + 32, size);
+    i.p64(at + 40, nblk);
+    i.p32(at + 48, 201);
+    i.p32(at + 52, 1);
+    i.p32(at + NLINK, nlink);
+    i.p32(at + 60, mode);
     for n in 0..4 {
-        i.p64(at + 56 + n * 16, NOW + n as u64);
-        i.p32(at + 64 + n * 16, 500 + n as u32);
+        i.p64(at + 64 + n * 16, NOW + n as u64);
+        i.p32(at + 72 + n * 16, 500 + n as u32);
     }
 }
 
-/// Move the fields of all inodes, as (from, length, to), and give the aggregate inode fileset 1.
+/// From what real disks have to the order of Linux JFS, as (from, length, to).
+const TO_LINUX: [(usize, usize, usize); 7] =
+    [(4, 4, 8), (12, 4, 12), (16, 4, 0), (24, 24, 16), (56, 4, 40), (48, 8, 44), (60, 68, 52)];
+
+/// Put the fields of all inodes in the order of Linux JFS, then move them as given, and give the
+/// aggregate inode fileset 1.
 pub fn jfs2_other_layout(i: &mut Img, moves: &[(usize, usize, usize)]) {
     let table = 11 * B + 16 * 512;
-    i.p32(table + 4, 1);
     let extents = (0..64).map(|n| if n < 32 { 32 * B + n * 512 } else { 40 * B + (n - 32) * 512 });
     for at in extents.chain([table]).collect::<Vec<_>>() {
-        let old = i.0[at..at + 224].to_vec();
-        i.0[at..at + 224].fill(0);
-        for &(from, len, to) in moves {
-            i.put(at + to, &old[from..from + len]);
+        for (n, moves) in [&TO_LINUX[..], moves].into_iter().enumerate() {
+            let old = i.0[at..at + 224].to_vec();
+            i.0[at..at + 224].fill(0);
+            for &(from, len, to) in moves {
+                i.put(at + to, &old[from..from + len]);
+            }
+            if n == 0 && old.iter().any(|&b| b != 0) {
+                i.p32(at + 4, if at == table { 1 } else { 16 });
+            }
         }
     }
 }
@@ -133,16 +144,14 @@ pub fn jfs2(blocks: usize) -> Img {
     let mut i = Img::new(blocks * B);
     for sb in [0x8000, 0xF000] {
         i.put(sb, b"J2FS");
-        i.p32(sb + 4, 1);
-        i.p64(sb + 8, (blocks * 8) as u64);
-        i.p32(sb + 16, 4096);
-        i.p16(sb + 20, 12);
-        i.p16(sb + 22, 3);
-        i.p32(sb + 24, 512);
-        i.p16(sb + 28, 9);
-        i.p32(sb + 32, 8192);
-        i.p32(sb + 40, 2); // dirty
-        i.p32(sb + 0xA0, 1);
+        i.p32(sb + 4, 2);
+        i.p64(sb + 8, NOW);
+        i.put(sb + 24, b"/home");
+        i.p64(sb + 56, (blocks * 8) as u64);
+        for (n, v) in [4096, 12, 512, 9, 3, 8192, 0x100, 2].into_iter().enumerate() {
+            i.p32(sb + 64 + n * 4, v); // the last: dirty
+        }
+        pxd(&mut i, sb + 96, 4, 11);
     }
     // Aggregate inode table at block 11; inode 16 maps the inode map, in two extents.
     let a16 = 11 * B + 16 * 512;
@@ -254,7 +263,7 @@ pub fn jfs2_delete_big(i: &mut Img) {
     i.0[r + 17] = 5;
     i.0.copy_within(r + 25..r + 30, r + 24);
     i.put(r + 32, &[7, 0]);
-    i.p32(32 * B + 6 * 512 + 40, 0);
+    i.p32(32 * B + 6 * 512 + NLINK, 0);
 }
 
 /// Delete /single: its space joins the previous entry; link count goes to 0.

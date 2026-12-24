@@ -3,9 +3,9 @@
 Mounts AIX disks read-only on Linux: AIX LVM, JFS2 and JFS (JFS1). It is one static
 binary that needs only the kernel's `fuse` module, so it can be copied to any RHEL box.
 
-> **Known problem.** On the first real AIX disks it was tried on, LVM and `--image` worked, but the
-> JFS2 filesystems were reported as UNREADABLE. Version 0.9.1 finds out the layout from each disk, which
-> has not been confirmed on a real one yet. If you still see UNREADABLE, please send the
+> **Known problem.** Up to 0.10.0, JFS2 filesystems of real AIX disks were reported as UNREADABLE.
+> 0.10.1 has the superblock and inode layout from a dump of a real one, but mounting a
+> real one has not been confirmed yet. If you still see UNREADABLE, please send the
 > `unreadable-NAME.txt` from the report. It can include file names, but no file contents.
 >
 > **Experimental.** The filesystem code has not been validated against a real AIX disk. Do not rely
