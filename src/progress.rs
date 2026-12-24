@@ -15,20 +15,22 @@ pub enum Work {
     Copy,
     Verify,
     Pack,
+    Upload,
 }
-const KINDS: [Work; 6] = [Work::Raw, Work::Files, Work::Hash, Work::Copy, Work::Verify, Work::Pack];
+const KINDS: [Work; 7] =
+    [Work::Raw, Work::Files, Work::Hash, Work::Copy, Work::Verify, Work::Pack, Work::Upload];
 
 struct State {
     log: Option<File>,
     /// Work announced and not finished.
-    todo: [u64; 6],
+    todo: [u64; 7],
     /// Per second, as measured in this run.
-    rate: [Option<f64>; 6],
+    rate: [Option<f64>; 7],
     /// Announced work of unknown length.
     untimed: Vec<String>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { log: None, todo: [0; 6], rate: [None; 6], untimed: vec![] });
+static STATE: Mutex<State> = Mutex::new(State { log: None, todo: [0; 7], rate: [None; 7], untimed: vec![] });
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -66,6 +68,7 @@ fn guess(w: Work) -> f64 {
         Work::Raw => (cpus.min(8.0) * 60.0).min(300.0),
         Work::Verify => (cpus * 100.0).min(300.0),
         Work::Pack => 5.0,
+        Work::Upload => 50.0,
     };
     mib * 1048576.0
 }
@@ -110,6 +113,11 @@ fn when(secs: f64) -> String {
         c if c.is_empty() => format!("about {long}"),
         c => format!("about {long} (at {c})"),
     }
+}
+
+/// Local date and time.
+pub fn now() -> String {
+    clock(0, true)
 }
 
 /// Local time some seconds from now, with the date if it is another day or `full`.

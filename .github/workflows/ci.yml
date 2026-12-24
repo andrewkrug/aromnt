@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck install.sh tests/easy.sh
+      - run: shellcheck install.sh build.sh tests/easy.sh tests/upload.sh
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
@@ -24,6 +24,7 @@ jobs:
           cargo build --locked
           sudo tests/fuse.sh "$PWD/target/debug/aromnt" /tmp/sample
           sudo tests/easy.sh "$PWD/target/debug/aromnt" /tmp/sample
+          sudo tests/upload.sh "$PWD/target/debug/aromnt" /tmp/sample
   ansible:
     runs-on: ubuntu-latest
     timeout-minutes: 10

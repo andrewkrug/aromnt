@@ -2,7 +2,7 @@
 
 use crate::images;
 use crate::resume::{self, Plan, Run, STATE};
-use crate::{print_deleted, print_info};
+use crate::{print_deleted, print_info, upload};
 use anyhow::{bail, ensure, Context, Result};
 #[cfg(test)]
 use aromnt::dev::FileDev;
@@ -273,6 +273,11 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
     }
 
     let mut images = vec![];
+    if let (true, Some(d)) = (restricted > 0, &want.images) {
+        let why = "Files on the CSAM hash list were found on these disks. Do not copy or send the images.\n\
+                   Go through your legal reporting process.\n";
+        fs::write(d.join(upload::DO_NOT_SEND), why)?;
+    }
     if !plan.is_empty() {
         writeln!(out, "\nIMAGES")?;
     }
@@ -355,6 +360,8 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
             }
         }
     }
+    log_to(None);
+    run.ended()?;
     ensure!(
         problems.is_empty(),
         "{}\nThe same command tries again what failed, and keeps the rest",

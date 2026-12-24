@@ -10,9 +10,16 @@ docker run --rm -v "$PWD":/src -v aromnt-cargo:/usr/local/cargo/registry -v arom
   -w /src -e CARGO_TARGET_DIR=/target "$image" sh -euc '
     targets="${*:-x86_64-unknown-linux-musl aarch64-unknown-linux-musl}"
     rustup -q target add $targets
+    # For the C and assembly in ring (TLS): clang builds for any target, given its headers.
+    dpkg --add-architecture amd64; dpkg --add-architecture arm64
+    apt-get -qq update
+    apt-get -qq -y install --no-install-recommends clang llvm >/dev/null 2>&1
+    (cd /tmp && apt-get -qq download musl-dev:amd64 musl-dev:arm64 && for d in musl-dev_*.deb; do dpkg-deb -x "$d" /musl; done)
     # rust-lld and the bundled musl make a C cross-toolchain unnecessary.
     export RUSTFLAGS="-C linker=rust-lld -C linker-flavor=ld.lld"
     for t in $targets; do
+      v=$(echo "$t" | tr - _); a=${t%%-*}
+      export "CC_$v=clang" "AR_$v=llvm-ar" "CFLAGS_$v=-nostdlibinc -isystem /musl/usr/include/$a-linux-musl"
       cargo build --release --locked --target "$t"
       cp "/target/$t/release/aromnt" "dist/aromnt-${t%%-*}"
     done' sh "$@"

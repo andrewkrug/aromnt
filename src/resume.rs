@@ -82,6 +82,12 @@ impl Run {
         Journal::open(&self.dir.join(STATE).join(name))
     }
 
+    /// Nothing more will be written until it is started again, even if there were problems.
+    pub fn ended(&self) -> Result<()> {
+        self.book.put("ended", json!(self.starts.len()));
+        self.book.sync()
+    }
+
     pub fn finish(&self, now: &str) -> Result<()> {
         self.book.put("done", now.into());
         self.book.sync()

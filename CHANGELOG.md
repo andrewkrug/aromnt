@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.12.0 (2026-12-23)
+
+- `aromnt upload DIR...` sends finished images and reports to the S3 bucket named in `AROMNT_S3_BUCKET`, in
+  parts, with SHA-256 checks. With `--watch` it goes on and sends more as it is finished. It finds
+  AWS credentials where the AWS CLI does, continues after a stop, and never replaces objects of others
+- The binaries are larger, about 18 MB, because of the AWS SDK
+
 ## 0.11.0 (2026-12-23)
 
 - `--mount-images DIR` mounts the images that `--image` made, and the filesystems in them, without searching or

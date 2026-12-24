@@ -207,6 +207,38 @@ can be very large. Hand over the image directory with it.
 `AGENTS.md` in it is a guide for an analyst or an AI agent on another machine: what is there, rules
 for handling it, what to examine on an AIX system, and tables of this case's disks and volumes.
 
+### Sending to S3
+
+    export AROMNT_S3_BUCKET=your-bucket
+    sudo -E aromnt upload --preview /evidence/case1      # what would be sent, and as what
+    sudo -E aromnt upload /evidence/case1                # send what is finished
+    sudo -E aromnt upload --watch /evidence/case1        # and go on as more is finished, until Ctrl-C
+
+Start `--watch` before or during `--easy --image /evidence/case1 --output /evidence/case1`, in another terminal or
+`tmux`. Several directories can be given. `/evidence/case1/sdb.img.xz` becomes `case1/sdb.img.xz` in the
+bucket: the name of the directory, and the path in it.
+
+**Credentials** come from where the AWS CLI looks: environment, `~/.aws` files with profiles, SSO, assumed roles or
+`credential_process`, then container and instance roles. `sudo` can hide yours. If it does, name them:
+
+    sudo env AROMNT_S3_BUCKET="$AROMNT_S3_BUCKET" AWS_PROFILE=... AWS_CONFIG_FILE="$HOME/.aws/config" \
+        AWS_SHARED_CREDENTIALS_FILE="$HOME/.aws/credentials" aromnt upload /evidence/case1
+
+- **All files in the directory are sent** once they have not changed for 30 seconds, except: incomplete images, reports of
+  runs that are not over, hidden files, links, other filesystems mounted there, and `-PII-VALUES-` files
+  (`--include-pii-values` sends those). Use a directory that has only evidence.
+- Each part has a SHA-256 that S3 checks. An image or archive that does not have the SHA-256 in its manifest is not sent.
+- **Nothing is replaced** but what it sent itself and has changed since, such as `MANIFEST.sha256`. Other
+  objects with the same name are reported as `REVIEW`.
+- After a stop, the same command goes on with the next part. Progress is in `.aromnt-upload-*` in the directory.
+- If files on the CSAM hash list were found, it sends nothing.
+
+It needs `s3:PutObject` on `arn:aws:s3:::your-bucket/*`. `s3:GetObject` and `s3:ListBucket` let it recognise what is there and
+are needed to update a file; `s3:AbortMultipartUpload` lets it clean up. With a KMS key, also
+`kms:GenerateDataKey` and `kms:Decrypt`. `AROMNT_S3_BUCKET_OWNER`, an account number, makes S3 refuse if the bucket is not
+that account's. Images hold everything that was on the disks, so keep public access blocked, and consider Object Lock and
+access logs. Parts of an upload that is never finished cost money until a lifecycle rule removes them.
+
 **Neither the archive nor the images are encrypted**, and they can hold everything that was on the
 disks. Encrypt them before they leave the machine, for example with `gpg -c`.
 

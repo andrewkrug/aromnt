@@ -15,6 +15,8 @@ mod images;
 mod resume;
 #[cfg(target_os = "linux")]
 mod unmount;
+#[cfg(target_os = "linux")]
+mod upload;
 
 /// Read-only access to AIX disks (LVM, JFS, JFS2) for forensic analysis.
 ///
@@ -113,6 +115,23 @@ enum Cmd {
     /// Unmount what --easy and mount have mounted: all of it, or only the mount points given
     #[command(alias = "umount")]
     Unmount { mountpoints: Vec<PathBuf> },
+    /// Send finished images and reports to the S3 bucket named in AROMNT_S3_BUCKET, as
+    /// DIRECTORY/FILE. Uses the AWS credentials that the AWS CLI would. Never replaces what others
+    /// put there. The same command goes on after a stop
+    Upload {
+        /// Directories with images and reports, such as those given to --image and --output
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Go on and send more as it is finished, until stopped with Ctrl-C
+        #[arg(long)]
+        watch: bool,
+        /// Only list what would be sent, and as what
+        #[arg(long, conflicts_with = "watch")]
+        preview: bool,
+        /// Also send the files made by --pii-values, which are left out otherwise
+        #[arg(long)]
+        include_pii_values: bool,
+    },
     /// List deleted files whose inodes survive. Recover one with `cat VOLUME:#INODE`
     Deleted {
         volume: String,
@@ -359,6 +378,13 @@ fn run() -> Result<()> {
         Cmd::Mount { .. } | Cmd::Unmount { .. } => bail!("mounting is only supported on Linux"),
         #[cfg(target_os = "linux")]
         Cmd::Unmount { mountpoints } => unmount::run(&mountpoints)?,
+        #[cfg(target_os = "linux")]
+        Cmd::Upload { dirs, watch, preview, include_pii_values: values } => {
+            drop(out);
+            return upload::run(&dirs, upload::Choices { watch, preview, values });
+        }
+        #[cfg(not(target_os = "linux"))]
+        Cmd::Upload { .. } => bail!("uploading is only supported on Linux"),
     }
     out.flush()?;
     Ok(())
