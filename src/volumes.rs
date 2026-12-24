@@ -31,6 +31,8 @@ pub struct Options {
 #[derive(Default)]
 pub struct Set {
     pub volumes: Vec<Volume>,
+    /// Images of whole disks, by name: unlike disks, compressed ones cannot be read without this.
+    pub images: Vec<(String, Dev)>,
     /// Report lines describing disks and volume groups.
     pub report: Vec<String>,
 }
@@ -69,13 +71,15 @@ pub struct Source {
     /// Starts at the AIX disk, which may be some way into the device.
     pub dev: Dev,
     pub offset: u64,
+    /// All of the device.
+    whole: Dev,
     pub content: Content,
     notes: Vec<String>,
 }
 
 impl Source {
     pub fn new(path: PathBuf, dev: Dev, content: Content) -> Self {
-        Self { path, dev, offset: 0, content, notes: vec![] }
+        Self { path, whole: dev.clone(), dev, offset: 0, content, notes: vec![] }
     }
 
     /// Looks at the start of the device, and if nothing from AIX is there, searches it.
@@ -185,8 +189,19 @@ impl Set {
     pub fn from_sources(sources: Vec<Source>, opt: &Options) -> Result<Self> {
         let mut set = Self::default();
         let mut disks: Vec<(String, Dev, lvm::PvRecord)> = vec![];
-        for Source { path, dev, content, notes, .. } in sources {
+        for Source { path, dev, content, notes, whole, .. } in sources {
             let shown = path.display().to_string();
+            if path.is_file() {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let stem = name.trim_end_matches(".xz").trim_end_matches(".img");
+                let free = |n: &String| !set.images.iter().any(|i| i.0 == *n);
+                let mut names = (1..).map(|n| match n {
+                    1 => format!("{stem}.img"),
+                    n => format!("{stem}-{n}.img"),
+                });
+                let name = names.find(free).expect("endless");
+                set.images.push((name, whole));
+            }
             set.report.extend(notes);
             match content {
                 Content::Pv(rec) => {

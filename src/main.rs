@@ -10,6 +10,8 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 mod easy;
 #[cfg(target_os = "linux")]
+mod images;
+#[cfg(target_os = "linux")]
 mod resume;
 #[cfg(target_os = "linux")]
 mod unmount;
@@ -23,7 +25,7 @@ mod unmount;
 struct Cli {
     /// Do everything: find attached AIX disks (or use those given), set them read-only,
     /// report on them, list deleted files, search for personal data and signs of tampering, leave them mounted in
-    /// /mnt/aix-*, and pack the results in one archive
+    /// /mnt/aix-*, and pack the results in one archive. A directory stands for the images in it
     #[arg(long, value_name = "DISK", num_args = 0..)]
     easy: Option<Vec<PathBuf>>,
     /// Where --easy puts its results [default: /mnt/forensic_data]. Made if missing. Each run
@@ -62,6 +64,13 @@ struct Cli {
     /// stopped, and leaves a finished one as it is. Images are never made twice
     #[arg(long, requires = "easy")]
     fresh: bool,
+    /// Mount images of disks made with --image, and the filesystems in them, in /mnt/aix-*, and do
+    /// nothing else. Give their directory, or all images of a volume group
+    #[arg(long, value_name = "DIR|IMAGE", num_args = 1.., conflicts_with = "easy")]
+    mount_images: Option<Vec<PathBuf>>,
+    /// With --mount-images: first check the images against MANIFEST.sha256, which reads all of them
+    #[arg(long, requires = "mount_images")]
+    verify: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -265,6 +274,15 @@ fn run() -> Result<()> {
                 cli.fresh,
             );
             bail!("--easy is only supported on Linux");
+        }
+    }
+    if let Some(images) = cli.mount_images {
+        #[cfg(target_os = "linux")]
+        return images::run(&images, cli.verify);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (images, cli.verify);
+            bail!("--mount-images is only supported on Linux");
         }
     }
     let mut out = std::io::stdout().lock();

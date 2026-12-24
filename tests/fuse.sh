@@ -14,7 +14,7 @@ done
 fail() { echo "FAIL: $*"; cat "$m.log"; kill $pid; exit 1; }
 same() { [ "$1" = "$2" ] || fail "$3: got '$1', want '$2'"; }
 
-same "$(ls "$m" | tr '\n' ' ')" "_deleted _raw hd1 hd2 " "top level"
+same "$(ls "$m" | tr '\n' ' ')" "_deleted _disks _raw hd1 hd2 " "top level"
 same "$(ls "$m/hd1/dir" | wc -l | tr -d ' ')" 200 "directory size"
 same "$(readlink "$m/hd1/link")" dir/hello symlink
 same "$(ls "$m/_deleted/hd1" "$m/_deleted/hd2" | grep _)" "$(printf '%s\n' "$m/_deleted/hd1:" 6_big "$m/_deleted/hd2:" 18_single)" "deleted files"
@@ -26,6 +26,7 @@ for f in hd1:/hello hd2:/large hd2:/double; do
   a=$("$bin" cat "$f" "$img"/disk0.img "$img"/disk1.img | sha256sum)
   same "$(sha256sum <"$m/$(echo $f | tr -d :)")" "$a" "$f contents"
 done
+for d in disk0 disk1; do cmp "$img/$d.img" "$m/_disks/$d.img" || fail "$d differs"; done
 # The raw image must reopen as the same filesystem.
 "$bin" ls hd1:/ "$m/_raw/hd1.img" | grep -q hello || fail "raw image"
 for c in "touch $m/hd1/new" "rm -f $m/hd1/hello" "sh -c 'echo x >>$m/hd1/hello'" "mkdir $m/hd1/d" "chmod 777 $m/hd1/hello"; do

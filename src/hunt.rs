@@ -1229,7 +1229,7 @@ mod tests {
     fn run(root: Fake, others: Vec<Volume>) -> Outcome {
         let mut volumes = vec![root.volume("hd4")];
         volumes.extend(others);
-        let set = Set { volumes, report: vec![] };
+        let set = Set { volumes, ..Default::default() };
         hunt(&[Target { name: "aix-rootvg".into(), vgid: "x".into(), set: &set, mount: None }])
     }
 

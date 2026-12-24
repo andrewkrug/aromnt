@@ -1,5 +1,6 @@
 //! `aromnt --easy`: find AIX disks, protect them, report, and leave them mounted.
 
+use crate::images;
 use crate::resume::{self, Plan, Run, STATE};
 use crate::{print_deleted, print_info};
 use anyhow::{bail, ensure, Context, Result};
@@ -21,9 +22,11 @@ use aromnt::raw;
 use aromnt::volumes::{Content, Options, Set, Source};
 use aromnt::xz;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -32,7 +35,8 @@ use std::time::{Duration, Instant};
 const ROOT: &str = "/mnt";
 
 /// Prints to the terminal and to report.txt, or keeps what is for the latter until that is known.
-struct Report {
+#[derive(Default)]
+pub struct Report {
     file: Option<File>,
     held: Vec<u8>,
 }
@@ -77,11 +81,11 @@ pub struct Choices {
 }
 
 /// A volume group or bare filesystem that has been reported on.
-struct Kept {
-    name: String,
+pub struct Kept {
+    pub name: String,
     id: String,
-    set: Set,
-    at: Option<PathBuf>,
+    pub set: Set,
+    pub at: Option<PathBuf>,
 }
 
 pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
@@ -94,10 +98,10 @@ pub fn run(sources: &[PathBuf], want: Choices) -> Result<()> {
         .mode(0o700)
         .create(&want.output)
         .with_context(|| format!("creating the output directory {}", want.output.display()))?;
-    let mut out = Report { file: None, held: vec![] };
+    let mut out = Report::default();
     writeln!(out, "DISKS")?;
 
-    let disks = if sources.is_empty() { attached_disks()? } else { sources.to_vec() };
+    let disks = if sources.is_empty() { attached_disks()? } else { images::find(sources)? };
     // Disks of one volume group belong together; a bare filesystem stands alone.
     let mut groups: BTreeMap<String, Vec<Source>> = BTreeMap::new();
     let mut ids = Ids::new();
@@ -431,7 +435,7 @@ fn show_finished(
     empty_dir(&scratch)?;
     let (mut failed, mut kept) = (0, vec![]);
     for (id, disks) in groups {
-        match mounted_at(&format!("aromnt:{id}"))? {
+        match mounted_at(&source_name(&id, &disks))? {
             Some(at) if add.is_none() => writeln!(out, "still mounted on {}", at.display())?,
             _ => match one(&id, disks, &scratch, out) {
                 Ok(k) => kept.push(k),
@@ -720,15 +724,29 @@ fn manifest(image: &Path) -> PathBuf {
     image.with_file_name("MANIFEST.sha256")
 }
 
+/// What a mount is called in /proc/mounts, to find it again. Images have another name than the
+/// disks they are of, so that both can be mounted and neither is taken for the other.
+fn source_name(id: &str, disks: &[Source]) -> String {
+    let mut files: Vec<PathBuf> =
+        disks.iter().filter(|d| d.path.is_file()).filter_map(|d| d.path.canonicalize().ok()).collect();
+    if files.is_empty() {
+        return format!("aromnt:{id}");
+    }
+    files.sort();
+    let mut h = Sha256::new();
+    files.iter().for_each(|f| h.update([f.as_os_str().as_bytes(), b"\0"].concat()));
+    format!("aromnt:{id}:images-{}", hex(&h.finalize()[..6]))
+}
+
 /// Report on and mount one volume group or bare filesystem.
-fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Kept> {
+pub fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Kept> {
     let shown: Vec<String> = disks.iter().map(|d| d.path.display().to_string()).collect();
     writeln!(out, "\n{}", shown.join(" "))?;
+    let source = source_name(id, &disks);
     let mut set = Set::from_sources(disks, &Options::default())?;
     say("searching for deleted files; this reads every inode and can take a while");
     set.find_deleted();
 
-    let source = format!("aromnt:{id}");
     let existing = mounted_at(&source)?;
     let at = match &existing {
         Some(p) => p.clone(),
@@ -777,7 +795,7 @@ fn one(id: &str, disks: Vec<Source>, dir: &Path, out: &mut Report) -> Result<Kep
 
 /// A disk already in the group with the same PVID, and whether it is certainly the same
 /// disk by another path. A SAN copy has the same PVID too, and must not be passed over.
-fn twin(group: Option<&Vec<Source>>, ids: &Ids, s: &Source, id: &DiskId) -> Option<(PathBuf, bool)> {
+pub fn twin(group: Option<&Vec<Source>>, ids: &Ids, s: &Source, id: &DiskId) -> Option<(PathBuf, bool)> {
     let Content::Pv(new) = &s.content else { return None };
     let same = |o: &&Source| matches!(&o.content, Content::Pv(r) if r.pvid == new.pvid);
     let one_disk = |o: &&Source| {
@@ -810,7 +828,7 @@ fn attached_disks() -> Result<Vec<PathBuf>> {
 
 /// What is on this disk, and which group it belongs to if it is an AIX one.
 /// AIX disks are set read-only in the kernel; nothing else is changed.
-fn examine(p: &Path) -> Result<(String, Option<(String, Source)>)> {
+pub fn examine(p: &Path) -> Result<(String, Option<(String, Source)>)> {
     let block = fs::metadata(p)?.file_type().is_block_device();
     // O_EXCL fails if the disk or a partition of it is mounted or otherwise claimed.
     // A disk that is now used by this system can still carry an old AIX label, and
@@ -955,7 +973,7 @@ fn mount_in_background(set: Set, at: &Path, source: &str, log: &Path) -> Result<
     Ok(set)
 }
 
-fn load_fuse() -> Result<()> {
+pub fn load_fuse() -> Result<()> {
     let known =
         || fs::read_to_string("/proc/filesystems").is_ok_and(|s| s.lines().any(|l| l.ends_with("\tfuse")));
     if !known() {

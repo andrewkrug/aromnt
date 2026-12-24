@@ -169,6 +169,23 @@ three times.
     /evidence/case1/NAME.img.xz         one for each disk
     /evidence/case1/MANIFEST.sha256     check with: sha256sum -c MANIFEST.sha256
 
+### Mounting the images
+
+    sudo aromnt --mount-images /evidence/case1            # all images in that directory
+    sudo aromnt --mount-images /evidence/case1 --verify   # check them against MANIFEST.sha256 first
+
+This mounts what is in them read-only and does nothing else, also on another machine, and beside the disks they
+are of. In each `/mnt/aix-*`:
+
+    hd1/, hd4/ ...           the filesystems, with their files
+    _deleted/                deleted files that can be recovered
+    _raw/hd1.img ...         each logical volume
+    _disks/NAME.img ...      each whole disk as a plain dd image, unpacked as it is read; takes no space
+
+`_disks` is for tools such as The Sleuth Kit. Reading all of it is as slow as unpacking it. To search images
+and make a report, give the directory to `--easy` instead: `sudo aromnt --easy /evidence/case1`. If an image is there
+both as `.img.xz` and `.img`, the first is used. `sudo aromnt unmount` ends it.
+
 There is no need to unpack an image to use it: aromnt mounts `.img.xz` files directly. For other
 tools, `xz -dc NAME.img.xz > NAME.img` gives the plain image, and its SHA-256 is that of the disk.
 

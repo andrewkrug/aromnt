@@ -45,8 +45,9 @@ here, the rules, and what to look for. Case-specific tables are at the end.
 3. Mount the images on Linux with aromnt, without unpacking them (https://github.com/andrewkrug/aromnt). Give all the
    images of a volume group in one command:
 
-       sudo aromnt --easy /where/they/are/*.img.xz --no-package --output /tmp/new
+       sudo aromnt --mount-images /where/they/are --verify
 
+   With `--easy` in place of `--mount-images`, and without `--verify`, it also searches them and makes a new report.
    A single volume image, such as one saved from `_raw`, mounts the same way.
    Files are then in `/mnt/aix-*/<volume>/`, deleted ones in `/mnt/aix-*/_deleted/<volume>/`.
    Without mounting: `aromnt ls`, `cat`, `stat` and `deleted` work on the images directly.

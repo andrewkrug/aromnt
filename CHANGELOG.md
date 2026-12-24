@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0 (2026-12-23)
+
+- `--mount-images DIR` mounts the images that `--image` made, and the filesystems in them, without searching or
+  reporting. `--verify` checks them against `MANIFEST.sha256` first and mounts nothing if one differs
+- Mounts of images have `_disks/NAME.img`, the whole disks as plain `dd` images, for tools that cannot
+  read `.img.xz`. They take no space
+- `--easy DIR` takes all images in a directory
+- Images can be mounted at the same time as the disks they are of. Before, the disks' mount was taken for theirs
+
 ## 0.10.1 (2026-12-23)
 
 - **Fixed:** JFS2 filesystems of real disks were UNREADABLE. The layout of the superblock (version 2) and

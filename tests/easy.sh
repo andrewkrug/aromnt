@@ -192,6 +192,29 @@ ls "${made:-$w/o3}"/aromnt-report-*/report.txt >/dev/null || fail "default outpu
 "$bin" --easy "$w"/i/*.img.xz --output "$w/o7" >"$w/out" 2>&1 || fail "compressed images"
 [ "$(sha256sum </mnt/aix-vg2/hd1/hello)" = "$("$bin" cat hd1:/hello "$a" "$b" 2>/dev/null | sha256sum)" ] || fail "contents of compressed images"
 "$bin" umount >"$w/out" 2>&1 || fail "unmount images"
+# Or only mounted, beside the disks they are of, with the images themselves as plain ones.
+"$bin" --easy --no-pii --no-hunt --no-raw --no-package --output "$w/ob" >"$w/out" 2>&1 || fail "disks beside images"
+"$bin" --mount-images "$w/i" --verify >"$w/out" 2>&1 || fail "mount images"
+grep -q "All 2 images match" "$w/out" || fail "images not checked"
+[ "$(grep -c '^aromnt:' /proc/mounts)" = 2 ] || fail "disks and images not both mounted"
+at=$(sed -n 's,^\(/mnt/aix-vg[0-9]*\)/_disks .*,\1,p' "$w/out")
+[ "$(sha256sum <"$at/hd1/hello")" = "$(sha256sum </mnt/aix-vg2/hd1/hello)" ] || fail "file in a mounted image"
+cmp "$a" "$at/_disks/${a#/dev/}.img" || fail "plain image 1"
+cmp "$b" "$at/_disks/${b#/dev/}.img" || fail "plain image 2"
+[ ! -e /mnt/aix-vg2/_disks ] || fail "_disks for real disks"
+if touch "$at/_disks/x" 2>/dev/null; then fail "wrote to _disks"; fi
+"$bin" --mount-images "$w/i" >"$w/out" 2>&1 || fail "mount images again"
+[ "$(grep -c '^aromnt:' /proc/mounts)" = 2 ] || fail "images mounted twice"
+"$bin" umount >"$w/out" 2>&1 || fail "unmount disks and images"
+# Not if one was changed.
+mkdir "$w/l"; cp "$w"/i/* "$w/l"
+printf x | dd of="$w/l/${a#/dev/}.img.xz" bs=1 seek=5000 conv=notrunc 2>/dev/null
+if "$bin" --mount-images "$w/l" --verify >"$w/out" 2>&1; then fail "mounted a changed image"; fi
+grep -q "nothing was mounted: .*${a#/dev/}.img.xz: NOT the SHA-256" "$w/out" || fail "changed image not named"
+if grep -q "^aromnt" /proc/mounts; then fail "mounted in spite of that"; fi
+# A directory stands for its images in --easy too.
+"$bin" --easy "$w/i" --no-pii --no-hunt --no-raw --no-package --output "$w/oc" >"$w/out" 2>&1 || fail "directory of images"
+"$bin" umount >"$w/out" 2>&1 || fail "unmount directory of images"
 rm /mnt/aix-vg1/keep; rmdir /mnt/aix-vg1
 # A filesystem that cannot be read is a failure, and what is needed to find out why is kept.
 cp "$w/disk0.img" "$w/broken.img"

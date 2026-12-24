@@ -117,7 +117,7 @@ pub struct Entry {
 }
 
 /// Read what this program wrote, as comments, before each checksum.
-fn entries(manifest: &str) -> Vec<Entry> {
+pub fn entries(manifest: &str) -> Vec<Entry> {
     let mut out = vec![];
     let mut about: Vec<&str> = vec![];
     for l in manifest.lines() {

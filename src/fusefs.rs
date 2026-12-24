@@ -1,5 +1,6 @@
 //! FUSE front end (Linux). The mount root has one directory per filesystem and
-//! `_raw/`, which exposes every logical volume as an image file.
+//! `_raw/`, which exposes every logical volume as an image file. If they come from images of
+//! disks, `_disks/` has those, uncompressed.
 
 use crate::deleted::Data;
 use crate::dev::Dev;
@@ -23,10 +24,13 @@ const TTL: Duration = Duration::from_secs(3600);
 const TOP: u64 = 1;
 const RAW_DIR: u64 = 2;
 const DEL_DIR: u64 = 3;
+const DISK_DIR: u64 = 4;
 const RAW_BASE: u64 = 16;
 const DEL_BASE: u64 = 1 << 32;
+const DISK_BASE: u64 = 1 << 33;
 const RAW_NAME: &str = "_raw";
 const DEL_NAME: &str = "_deleted";
+const DISK_NAME: &str = "_disks";
 /// FUSE inode = (volume index + 1) << 48 | on-disk inode.
 const VOL_SHIFT: u32 = 48;
 /// fuse_open_out flag FOPEN_KEEP_CACHE.
@@ -39,6 +43,8 @@ enum Node {
     DelDir,
     Del(usize),
     Raw(usize),
+    DiskDir,
+    Disk(usize),
     File(usize, u64),
 }
 
@@ -110,6 +116,11 @@ impl Aix {
             TOP => Some(Node::Top),
             RAW_DIR => Some(Node::RawDir),
             DEL_DIR => Some(Node::DelDir),
+            DISK_DIR => Some(Node::DiskDir),
+            _ if ino >> VOL_SHIFT == 0 && ino >= DISK_BASE => {
+                let i = (ino - DISK_BASE) as usize;
+                (i < self.set.images.len()).then_some(Node::Disk(i))
+            }
             _ if ino >> VOL_SHIFT == 0 && ino >= DEL_BASE => {
                 let i = (ino - DEL_BASE) as usize;
                 (i < self.set.volumes.len()).then_some(Node::Del(i))
@@ -136,7 +147,10 @@ impl Aix {
 
     fn attr(&self, ino: u64) -> Result<FileAttr, c_int> {
         Ok(match self.node(ino).ok_or(ENOENT)? {
-            Node::Top | Node::RawDir | Node::DelDir | Node::Del(_) => synthetic(ino, FileType::Directory, 0),
+            Node::Top | Node::RawDir | Node::DelDir | Node::Del(_) | Node::DiskDir => {
+                synthetic(ino, FileType::Directory, 0)
+            }
+            Node::Disk(i) => synthetic(ino, FileType::RegularFile, self.set.images[i].1.size()),
             Node::Raw(i) => synthetic(ino, FileType::RegularFile, self.set.volumes[i].dev.size()),
             Node::File(v, n) => {
                 let a = self.fs(v).ok_or(ENOENT)?.stat(n).map_err(|e| log("stat", n, &e))?;
@@ -171,6 +185,9 @@ impl Aix {
                 if self.set.volumes.iter().any(|v| !v.deleted.is_empty()) {
                     out.push((DEL_DIR, DEL_NAME.into()));
                 }
+                if !self.set.images.is_empty() {
+                    out.push((DISK_DIR, DISK_NAME.into()));
+                }
                 out.extend(
                     vols.filter(|(i, _)| self.fs(*i).is_some())
                         .filter_map(|(i, v)| Some((Self::enc(i, ROOT_INO)?, v.name.clone().into_bytes()))),
@@ -196,7 +213,12 @@ impl Aix {
                         .filter_map(|d| Some((Self::enc(i, d.attr.ino)?, d.file_name()))),
                 );
             }
-            Node::Raw(_) => return Err(ENOTDIR),
+            Node::DiskDir => {
+                out.push((TOP, b"..".to_vec()));
+                let disks = self.set.images.iter().enumerate();
+                out.extend(disks.map(|(i, d)| (DISK_BASE + i as u64, d.0.clone().into_bytes())));
+            }
+            Node::Raw(_) | Node::Disk(_) => return Err(ENOTDIR),
             Node::File(v, n) => {
                 let fs = self.fs(v).ok_or(ENOENT)?;
                 let up = match n {
@@ -231,7 +253,8 @@ impl Aix {
 
     fn open_file(&self, ino: u64) -> Result<Handle, c_int> {
         match self.node(ino).ok_or(ENOENT)? {
-            Node::Top | Node::RawDir | Node::DelDir | Node::Del(_) => Err(EISDIR),
+            Node::Top | Node::RawDir | Node::DelDir | Node::Del(_) | Node::DiskDir => Err(EISDIR),
+            Node::Disk(i) => Ok(Handle::Raw(self.set.images[i].1.clone())),
             Node::Raw(i) => Ok(Handle::Raw(self.set.volumes[i].dev.clone())),
             Node::File(v, n) => {
                 let fs = self.fs(v).ok_or(ENOENT)?;
